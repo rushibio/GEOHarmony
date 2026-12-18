@@ -1,0 +1,8 @@
+geoharmony_raw/
+geoharmony_out/
+geoharmony_cache/checkpoints/
+local_supplements/
+__pycache__/
+*.pyc
+.env
+*.zip
