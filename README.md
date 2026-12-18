@@ -1,4 +1,4 @@
-# GEOHarmony v1.2
+# GEOHarmony v1.3
 
 Plug-and-play clinical metadata harmonizer, variable coverage reporter, publication enricher, and sample-level FASTQ resolver for **NCBI GEO (`GSE*`)** and **SRA / ENA (`PRJNA*`, `PRJEB*`, `SRP*`, `ERP*`, `SRR*`)**.
 

@@ -6,3 +6,7 @@ __pycache__/
 *.pyc
 .env
 *.zip
+*.egg-info/
+geoharmony_cache/
+build/
+dist/

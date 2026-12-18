@@ -1,11 +1,11 @@
 import io
+import re
 import xml.etree.ElementTree as ET
 from typing import Dict, List, Tuple
 
 import pandas as pd
-import requests
 
-from .ingest import clean_df_missing
+from .ingest import HTTP_SESSION, clean_df_missing
 
 ENA_FILEREPORT_URL = "https://www.ebi.ac.uk/ena/portal/api/filereport"
 ENA_SAMPLE_XML_URL = "https://www.ebi.ac.uk/ena/browser/api/xml"
@@ -29,22 +29,30 @@ SRA_REPORT_FIELDS = [
     "submitted_ftp",
 ]
 
+HOST_URL_RE = re.compile(r"^(?:https?://|ftp://|[a-z0-9.-]+\.[a-z]{2,}/)", re.IGNORECASE)
 
-def _format_ftp_urls(series: pd.Series) -> str:
-    urls = []
+
+def _format_ftp_urls(series: pd.Series) -> Tuple[str, str]:
+    """
+    Splits real FTP/HTTP file paths from plain-text access notices
+    (e.g., 'Protected file(s). Go to dbGap') so notices are never mangled with 'https://'.
+    Returns (urls_str, notices_str).
+    """
+    urls: List[str] = []
+    notices: List[str] = []
     for cell in series.dropna().astype(str):
         for part in cell.split(";"):
             part = part.strip()
-            if part:
-                urls.append(f"https://{part}" if not part.startswith("http") else part)
-    return "; ".join(dict.fromkeys(urls))
+            if not part:
+                continue
+            if " " in part or not HOST_URL_RE.match(part):
+                notices.append(part)
+            else:
+                urls.append(f"https://{part}" if not part.startswith(("http://", "https://", "ftp://")) else part)
+    return "; ".join(dict.fromkeys(urls)), "; ".join(dict.fromkeys(notices))
 
 
 def _fetch_ena_biosample_attributes(sample_accs: List[str], chunk_size: int = 25) -> Dict[str, Dict[str, str]]:
-    """
-    Fetches BioSample XML attributes directly from ENA Browser API in batches,
-    indexing each sample under PRIMARY_ID, SECONDARY_ID, and EXTERNAL_ID (SAMN/SAMEA/SRS).
-    """
     attr_map: Dict[str, Dict[str, str]] = {}
     unique_accs = sorted(set(a.strip() for a in sample_accs if a and str(a).strip()))
 
@@ -52,7 +60,7 @@ def _fetch_ena_biosample_attributes(sample_accs: List[str], chunk_size: int = 25
         chunk = unique_accs[i : i + chunk_size]
         url = f"{ENA_SAMPLE_XML_URL}/{','.join(chunk)}?includeLinks=false"
         try:
-            resp = requests.get(url, timeout=30)
+            resp = HTTP_SESSION.get(url, timeout=30)
             if resp.status_code != 200 or not resp.text.strip():
                 continue
             root = ET.fromstring(resp.text)
@@ -88,12 +96,8 @@ def _fetch_ena_biosample_attributes(sample_accs: List[str], chunk_size: int = 25
 
 
 def fetch_sra_project(accession: str) -> Tuple[pd.DataFrame, pd.DataFrame, Dict]:
-    """
-    Ingests any PRJNA/PRJEB/PRJDB/SRP/ERP/DRP/SRX/SRR accession directly from ENA:
-      - Returns (raw_clinical_df, links_df, study_info) matching the exact GEO contract.
-    """
     acc = accession.strip().upper()
-    resp = requests.get(
+    resp = HTTP_SESSION.get(
         ENA_FILEREPORT_URL,
         params={
             "accession": acc,
@@ -113,23 +117,34 @@ def fetch_sra_project(accession: str) -> Tuple[pd.DataFrame, pd.DataFrame, Dict]
         raise ValueError(f"Empty run table returned by ENA Portal API for '{acc}'.")
 
     study_title = next((x for x in runs_df["study_title"].dropna().astype(str) if x.strip()), "")
-    sec_study = next((x for x in runs_df["secondary_study_accession"].dropna().astype(str) if x.strip()), "")
+    pri_study = next((x for x in runs_df["study_accession"].dropna().astype(str) if x.strip()), "").upper()
+    sec_study = next((x for x in runs_df["secondary_study_accession"].dropna().astype(str) if x.strip()), "").upper()
+
+    bioproject = ""
+    for cand in (pri_study, sec_study, acc):
+        if re.match(r"^PRJ[NED][A-Z]?\d+$", cand):
+            bioproject = cand
+            break
+
     study_info = {
         "dataset_id": acc,
         "source_type": "SRA/ENA",
+        "bioproject_id": bioproject,
         "title": study_title,
-        "summary": f"SRA/ENA Study {acc} ({sec_study}). {study_title}".strip(),
+        "summary": f"SRA/ENA Study {acc} ({pri_study or sec_study}). {study_title}".strip(),
         "pubmed_id": "",
         "supplementary_files": [],
+        "access_notice": "",
+        "gap_accession": "",
     }
 
-    # Fetch rich BioSample attributes once per unique sample
     sample_key_col = "sample_accession" if runs_df["sample_accession"].notna().any() else "secondary_sample_accession"
     unique_samples = runs_df[sample_key_col].dropna().astype(str).unique().tolist()
     biosample_attrs = _fetch_ena_biosample_attributes(unique_samples)
 
     clin_rows = []
     link_rows = []
+    all_notices: List[str] = []
 
     for sample_id, grp in runs_df.groupby(sample_key_col, sort=False):
         sid = str(sample_id).strip()
@@ -145,16 +160,27 @@ def fetch_sra_project(accession: str) -> Tuple[pd.DataFrame, pd.DataFrame, Dict]
         srr_list = sorted(set(grp["run_accession"].dropna().astype(str)))
         reads = pd.to_numeric(grp["read_count"], errors="coerce").dropna().sum()
 
+        fq_urls, fq_notice = _format_ftp_urls(grp["fastq_ftp"])
+        sub_urls, sub_notice = _format_ftp_urls(grp["submitted_ftp"])
+        row_notice = "; ".join(dict.fromkeys(x for x in (fq_notice, sub_notice) if x))
+        if row_notice:
+            all_notices.append(row_notice)
+        if not study_info["gap_accession"] and attrs.get("gap_accession"):
+            m_phs = re.search(r"\b(phs\d+)\b", str(attrs["gap_accession"]), re.IGNORECASE)
+            if m_phs:
+                study_info["gap_accession"] = m_phs.group(1).lower()
+        res_status = "AVAILABLE" if (fq_urls or sub_urls) else ("RESTRICTED" if row_notice else "UNRESOLVED")
+
+        # Do NOT fabricate a GEO-style 'source_name_ch1' column; preserve real BioSample attributes directly
         row = {
             "dataset_id": acc,
             "sample_id": sid,
             "_geo_title": s_title or s_alias,
-            "source_name_ch1": attrs.get("source_name", attrs.get("tissue", s_title)),
             "platform": "; ".join(insts) or "; ".join(strats),
             "source_file": f"{acc}_ena_biosample",
         }
         for k, v in attrs.items():
-            if k in ("_xml_title", "source_name"):
+            if k == "_xml_title":
                 continue
             if k not in row:
                 row[k] = v
@@ -165,6 +191,7 @@ def fetch_sra_project(accession: str) -> Tuple[pd.DataFrame, pd.DataFrame, Dict]
             "sample_id": sid,
             "sample_title": s_title or s_alias,
             "platform": "; ".join(insts),
+            "bioproject_id": bioproject,
             "srx_accession": "; ".join(srx_list),
             "biosample_accession": sid,
             "srr_runs": "; ".join(srr_list),
@@ -172,10 +199,15 @@ def fetch_sra_project(accession: str) -> Tuple[pd.DataFrame, pd.DataFrame, Dict]
             "library_layout": "; ".join(layouts),
             "instrument_model": "; ".join(insts),
             "total_read_count": int(reads) if reads > 0 else pd.NA,
-            "fastq_urls": _format_ftp_urls(grp["fastq_ftp"]) or pd.NA,
-            "submitted_urls": _format_ftp_urls(grp["submitted_ftp"]) or pd.NA,
+            "fastq_urls": fq_urls or pd.NA,
+            "submitted_urls": sub_urls or pd.NA,
+            "access_notice": row_notice or pd.NA,
+            "resource_status": res_status,
             "supplementary_file_urls": pd.NA,
             "pubmed_id": "",
         })
+
+    if all_notices:
+        study_info["access_notice"] = "; ".join(dict.fromkeys(all_notices))
 
     return clean_df_missing(pd.DataFrame(clin_rows)), pd.DataFrame(link_rows), study_info
