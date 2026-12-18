@@ -16,6 +16,7 @@ from .config import (
     NEVER_CACHE_HEADERS,
     PROFILES,
     SEX_MAP,
+    TECHNICAL_BOILERPLATE_COLS,
     get_cache_dir,
 )
 from .ingest import clean_missing
@@ -170,8 +171,10 @@ def _load_cache() -> Dict:
 def _save_cache(cache: Dict) -> None:
     p = _cache_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
+    tmp = f"{p}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cache, f, indent=2)
+    os.replace(tmp, p)
 
 
 def _clean_col_name(col: str) -> str:
@@ -473,6 +476,9 @@ def harmonize_dataset(
             if has_site and not has_state:
                 target, method, conf = "tissue", "rule_site_guard", 0.95
 
+        if target == "patient_id" and raw_df[col].notna().mean() < 0.50:
+            col_decisions[col] = (col, "kept_raw_sparse_patient_guard", 0.0)
+            continue
         if target:
             col_decisions[col] = (target, method, conf)
         elif samples:
@@ -527,6 +533,9 @@ def harmonize_dataset(
                 if target == "patient_id" and re.search(r"(?:^|_)(batch|center|centre|hospital|cohort|dataset|plate|chip|cluster|subtype|series)(?:$|_)", norm):
                     col_decisions[col] = (col, "kept_raw_patient_guard", conf)
                     continue
+                if target == "patient_id" and raw_df[col].notna().mean() < 0.50:
+                    col_decisions[col] = (col, "kept_raw_sparse_patient_guard_t2", conf)
+                    continue
                 col_decisions[col] = (target, f"llm:{model_used}", conf)
                 if norm not in NEVER_CACHE_HEADERS and conf >= 0.85:
                     cache["headers"][norm] = target
@@ -575,15 +584,22 @@ def harmonize_dataset(
             else:
                 both_present = out[target].notna() & raw_df[col].notna()
                 has_conflict = bool((out.loc[both_present, target].astype(str) != raw_df.loc[both_present, col].astype(str)).any())
-                out[target] = out[target].combine_first(raw_df[col])
                 if has_conflict and prev_cols:
+                    # Preserve the colliding source column verbatim rather than dropping/silently overwriting it
+                    if col != target and col not in out.columns:
+                        out[col] = raw_df[col]
+                    # Never mix conflicting patient_id namespaces; keep primary only and flag
+                    if target != "patient_id":
+                        out[target] = out[target].combine_first(raw_df[col])
                     review_items.append({
                         "dataset_id": dataset_id,
                         "source_file": str(raw_df["source_file"].iloc[0]),
                         "issue_type": "scalar_column_collision",
                         "raw_column": f"{prev_cols[0]} + {col}",
-                        "details": f"Both mapped to '{target}' with differing values; prioritized '{prev_cols[0]}'.",
+                        "details": f"Both mapped to '{target}' with differing values; kept '{prev_cols[0]}' in '{target}' and preserved '{col}' separately.",
                     })
+                else:
+                    out[target] = out[target].combine_first(raw_df[col])
             target_sources.setdefault(target, []).append(col)
         else:
             out[target] = raw_df[col]
@@ -631,6 +647,32 @@ def harmonize_dataset(
             continue
         if out[c].dtype == object or pd.api.types.is_string_dtype(out[c]):
             out[c] = out[c].map(clean_missing)
+
+    if "sample_type" in out.columns and out["sample_type"].notna().any():
+        st_uniq = {str(v).strip().lower() for v in out["sample_type"].dropna().unique()}
+        st_raw_src = " ".join(target_sources.get("sample_type", [])).lower()
+        if st_uniq.issubset({"yes", "no", "true", "false", "1", "0"}) and re.search(r"tumor|tumour|cancer|malignan", st_raw_src):
+            out["sample_type"] = out["sample_type"].map(
+                lambda x: ("tumor" if str(x).strip().lower() in ("yes", "true", "1") else "normal_control")
+                if pd.notna(x) else pd.NA
+            )
+        generic_st_tokens = {"tissue sample", "tissue", "sample", "specimen", "biospecimen", "human tissue", "dna", "rna"}
+        if st_uniq and st_uniq.issubset(generic_st_tokens) and "tissue" in out.columns and out["tissue"].notna().any():
+            t_uniq = {str(v).strip() for v in out["tissue"].dropna().unique()}
+            if len(t_uniq) > 1 or any(
+                re.search(r"\b(tumor|tumour|til|normal|metasta\w*|pbmc|blood|lymphocyte|organoid|cell[\s\-]?line)\b", v, re.IGNORECASE)
+                for v in t_uniq
+            ):
+                out["raw_sample_type"] = out["sample_type"]
+                out["sample_type"] = out["tissue"]
+                mapping_log.append({
+                    "dataset_id": dataset_id,
+                    "source_file": str(raw_df["source_file"].iloc[0]),
+                    "raw_column": "tissue (refined generic sample_type)",
+                    "target_column": "sample_type",
+                    "method": "rule_generic_sample_type_refined",
+                    "confidence": 0.90,
+                })
 
     if "sex" in out.columns and out["sex"].notna().any():
         out["sex"] = out["sex"].map(lambda x: SEX_MAP.get(str(x).strip().lower(), x) if pd.notna(x) else pd.NA)
@@ -722,7 +764,7 @@ def harmonize_cross_cohort_extras(
     if not use_llm or len(project_results) < 2 or not get_api_key():
         return []
 
-    schema_set = set(PROFILES.get(profile, CORE_SCHEMA)) | PROTECTED_ID_COLS
+    schema_set = set(PROFILES.get(profile, CORE_SCHEMA)) | PROTECTED_ID_COLS | TECHNICAL_BOILERPLATE_COLS
     batch_extras: Dict[str, Dict[str, List[str]]] = {}
 
     for res in project_results:
@@ -730,7 +772,7 @@ def harmonize_cross_cohort_extras(
         df = res["harm_df"]
         p_extras = {}
         for col in df.columns:
-            if col in schema_set or _is_id_like_column(col, df[col]):
+            if col in schema_set or col.strip().lower() in TECHNICAL_BOILERPLATE_COLS or _clean_col_name(col) in TECHNICAL_BOILERPLATE_COLS or _is_id_like_column(col, df[col]):
                 continue
             vals = df[col].dropna().astype(str).unique()[:4].tolist()
             if vals:

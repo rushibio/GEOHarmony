@@ -125,3 +125,14 @@ MATRIX_NAME_HINTS = (
     "expression", "expr", "matrix", "beta", "signal", "intensity",
     "raw_data", "raw.tar", "abundance", "deg", "deseq", "umi",
 )
+
+TECHNICAL_BOILERPLATE_COLS = {
+    "dataset_id", "sample_id", "raw_sample_title", "patient_id", "inferred_patient_id",
+    "platform", "source_file", "molecule_ch1", "molecule_ch2", "treatment_protocol_ch1",
+    "source_name_ch1", "biosamplemodel", "ncbi_submission_package", "submission_package",
+    "package", "organism", "scientific_name", "taxon_id", "insdc secondary accession",
+    "insdc center name", "insdc first public", "insdc last update", "insdc status",
+    "submitter handle", "biospecimen repository", "biospecimen repository sample id",
+    "submitted sample id", "gap_accession", "gap_consent_code", "gap_consent_short_name",
+    "gap_sample_id", "gap_subject_id", "study name", "study design",
+}
