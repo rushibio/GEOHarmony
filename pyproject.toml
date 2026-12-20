@@ -11,6 +11,7 @@ license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = [
     "GEOparse>=2.0.3",
+    "six>=1.16.0",
     "pandas>=2.0.0",
     "pyarrow>=14.0.0",
     "openpyxl>=3.1.0",
