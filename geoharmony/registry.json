@@ -1,0 +1,680 @@
+{
+  "version": "1.1.0",
+  "variables": {
+    "patient_id": {
+      "profile": "general",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Unique donor, subject, or patient identifier linking matched samples.",
+      "expected_dtype": [
+        "categorical",
+        "numeric"
+      ],
+      "synonyms": [
+        "patient_id",
+        "subject_id",
+        "donor_id",
+        "case_id",
+        "individual",
+        "submitted_subject_id",
+        "host_subject_id",
+        "patient",
+        "donor",
+        "subject"
+      ],
+      "anti_patterns": [
+        "batch",
+        "center",
+        "centre",
+        "hospital",
+        "cohort",
+        "dataset",
+        "plate",
+        "cluster",
+        "subtype",
+        "dependancy"
+      ]
+    },
+    "disease": {
+      "profile": "general",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Sample-level clinical diagnosis or disease entity.",
+      "expected_dtype": [
+        "categorical"
+      ],
+      "synonyms": [
+        "disease",
+        "diagnosis",
+        "disease_state",
+        "cancer_type",
+        "primary_diagnosis",
+        "host_disease",
+        "condition_disease"
+      ],
+      "anti_patterns": [
+        "oncotree_code",
+        "cancer_type_detailed",
+        "cancer_type_acronym",
+        "tumor_type"
+      ]
+    },
+    "tissue": {
+      "profile": "general",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Anatomical organ or tissue of origin (NOT intra-organ orientation or position such as circumferential location or laterality).",
+      "expected_dtype": [
+        "categorical"
+      ],
+      "synonyms": [
+        "tissue",
+        "organ",
+        "body_site",
+        "anatomical_site",
+        "primary_site",
+        "tumor_location",
+        "tumor_site",
+        "tissue_site",
+        "host_body_site",
+        "organism_part",
+        "biopsy_site",
+        "site_of_resection_or_biopsy"
+      ],
+      "anti_patterns": [
+        "icd_o_3",
+        "circumferential",
+        "anterior_tumor",
+        "distal_rectum",
+        "laterality",
+        "quadrant",
+        "clock_position",
+        "orientation"
+      ]
+    },
+    "sample_type": {
+      "profile": "general",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Biological specimen state (e.g., primary tumor, normal control, metastasis, TIL, blood).",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "sample_type",
+        "specimen_type",
+        "tissue_type",
+        "sample_category",
+        "is_tumor",
+        "tumor_status_sample",
+        "biospecimen_type"
+      ],
+      "anti_patterns": [
+        "sample_class",
+        "sample_display_name"
+      ]
+    },
+    "age": {
+      "profile": "general",
+      "ontology_id": "NCIT:C25150",
+      "ontology_label": "Age",
+      "ontology_relation": "skos:exactMatch",
+      "definition": "Patient age (typically in years at diagnosis or collection).",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "years",
+      "synonyms": [
+        "age",
+        "host_age",
+        "age_at_diagnosis",
+        "age_at_diagnosis_year",
+        "age_at_index",
+        "diagnosis_age",
+        "patient_age",
+        "donor_age",
+        "age_years"
+      ],
+      "anti_patterns": [
+        "stage",
+        "passage"
+      ]
+    },
+    "sex": {
+      "profile": "general",
+      "ontology_id": "NCIT:C28421",
+      "ontology_label": "Sex",
+      "ontology_relation": "skos:exactMatch",
+      "definition": "Biological sex of the patient/donor (male or female).",
+      "expected_dtype": [
+        "categorical"
+      ],
+      "synonyms": [
+        "sex",
+        "gender",
+        "host_sex",
+        "biological_sex",
+        "patient_sex",
+        "donor_sex"
+      ],
+      "anti_patterns": []
+    },
+    "treatment": {
+      "profile": "general",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Therapeutic intervention, regimen, chemotherapy, radiation, or drug exposure.",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "treatment",
+        "therapy",
+        "chemotherapy",
+        "adjuvant_chemotherapy",
+        "radiation_therapy",
+        "neoadjuvant_therapy",
+        "regimen",
+        "drug",
+        "treatment_type",
+        "pharmaceutical_therapy"
+      ],
+      "anti_patterns": [
+        "response",
+        "outcome"
+      ]
+    },
+    "outcome": {
+      "profile": "general",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "General clinical outcome or disease status at follow-up.",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "outcome",
+        "clinical_outcome",
+        "disease_outcome",
+        "vital_outcome"
+      ],
+      "anti_patterns": [
+        "os_",
+        "pfs_",
+        "dfs_",
+        "rfs_",
+        "dss_",
+        "drfs_"
+      ]
+    },
+    "histology": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Histological subtype or morphological classification of the tumor.",
+      "expected_dtype": [
+        "categorical"
+      ],
+      "synonyms": [
+        "histology",
+        "histologic_type",
+        "histological_type",
+        "histopathology",
+        "morphology",
+        "pathology_type"
+      ],
+      "anti_patterns": [
+        "grade"
+      ]
+    },
+    "stage": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Overall AJCC/TNM or Dukes tumor stage (not isolated T, N, or M sub-scores).",
+      "expected_dtype": [
+        "categorical",
+        "numeric"
+      ],
+      "synonyms": [
+        "stage",
+        "tumor_stage",
+        "tnm_stage",
+        "ajcc_stage",
+        "ajcc_pathologic_tumor_stage",
+        "ajcc_clinical_stage",
+        "pathologic_stage",
+        "clinical_stage",
+        "dukes_stage",
+        "disease_stage",
+        "neoplasm_disease_stage_american_joint_committee_on_cancer_code"
+      ],
+      "anti_patterns": [
+        "tnm_t",
+        "tnm_n",
+        "tnm_m",
+        "pt_stage",
+        "pn_stage",
+        "pm_stage",
+        "braak"
+      ]
+    },
+    "grade": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Histologic tumor grade or differentiation level.",
+      "expected_dtype": [
+        "categorical",
+        "numeric"
+      ],
+      "synonyms": [
+        "grade",
+        "tumor_grade",
+        "histologic_grade",
+        "histological_grade",
+        "neoplasm_histologic_grade",
+        "differentiation_grade",
+        "who_grade"
+      ],
+      "anti_patterns": []
+    },
+    "msi_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Categorical microsatellite instability / mismatch repair status (MSS, MSI-L, MSI-H, pMMR, dMMR).",
+      "expected_dtype": [
+        "categorical"
+      ],
+      "synonyms": [
+        "msi_status",
+        "msi",
+        "mmr_status",
+        "microsatellite_instability_status",
+        "dmmr_status"
+      ],
+      "anti_patterns": [
+        "score",
+        "mantis",
+        "sensor",
+        "comment"
+      ]
+    },
+    "tmb_value": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Normalized Tumor Mutational Burden (mutations per megabase, mut/Mb).",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "mut/Mb",
+      "synonyms": [
+        "tmb_value",
+        "tmb",
+        "tmb_nonsynonymous",
+        "tumor_mutational_burden",
+        "tmb_score"
+      ],
+      "anti_patterns": [
+        "mutation_count",
+        "tbl_score"
+      ]
+    },
+    "pd_l1_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "PD-L1 / CD274 expression status or TPS/CPS score.",
+      "expected_dtype": [
+        "categorical",
+        "numeric"
+      ],
+      "synonyms": [
+        "pd_l1_status",
+        "pdl1_status",
+        "pd_l1",
+        "pdl1",
+        "pdl1_tps",
+        "pdl1_cps"
+      ],
+      "anti_patterns": []
+    },
+    "hrd_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Homologous recombination deficiency status or score.",
+      "expected_dtype": [
+        "categorical",
+        "numeric"
+      ],
+      "synonyms": [
+        "hrd_status",
+        "hrd",
+        "hrd_score"
+      ],
+      "anti_patterns": []
+    },
+    "mrd_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Minimal residual disease status (MRD+ / MRD-).",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "mrd_status",
+        "mrd",
+        "minimal_residual_disease"
+      ],
+      "anti_patterns": []
+    },
+    "ctdna_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Circulating tumor DNA detection status or level.",
+      "expected_dtype": [
+        "categorical",
+        "boolean",
+        "numeric"
+      ],
+      "synonyms": [
+        "ctdna_status",
+        "ctdna",
+        "circulating_tumor_dna"
+      ],
+      "anti_patterns": []
+    },
+    "treatment_response": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Clinical or pathological response to therapy (e.g., RECIST CR/PR/SD/PD, pCR, responder).",
+      "expected_dtype": [
+        "categorical"
+      ],
+      "synonyms": [
+        "treatment_response",
+        "therapy_response",
+        "response",
+        "recist_response",
+        "pathologic_response",
+        "best_overall_response",
+        "drug_response"
+      ],
+      "anti_patterns": []
+    },
+    "os_months": {
+      "profile": "oncology",
+      "ontology_id": "NCIT:C125201",
+      "ontology_label": "Overall Survival",
+      "ontology_relation": "skos:relatedMatch",
+      "definition": "Overall Survival (OS) duration in months from diagnosis/enrollment to death or last follow-up.",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "months",
+      "synonyms": [
+        "os_months",
+        "os_time",
+        "os_delay",
+        "os_delay_months",
+        "overall_survival_months",
+        "overall_survival_time",
+        "os_days",
+        "overall_survival_days"
+      ],
+      "anti_patterns": [
+        "status",
+        "event",
+        "cens"
+      ]
+    },
+    "os_status": {
+      "profile": "oncology",
+      "ontology_id": "NCIT:C25717",
+      "ontology_label": "Vital Status",
+      "ontology_relation": "skos:closeMatch",
+      "definition": "Overall Survival (OS) vital/event status (living vs deceased).",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "os_status",
+        "os_event",
+        "vital_status",
+        "overall_survival_status",
+        "os_censor"
+      ],
+      "anti_patterns": [
+        "month",
+        "day",
+        "time",
+        "delay"
+      ]
+    },
+    "dss_months": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Disease-Specific / Cancer-Specific Survival (DSS/CSS) duration in months.",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "months",
+      "synonyms": [
+        "dss_months",
+        "dss_time",
+        "css_months",
+        "disease_specific_survival_months"
+      ],
+      "anti_patterns": [
+        "status",
+        "event"
+      ]
+    },
+    "dss_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Disease-Specific / Cancer-Specific Survival (DSS/CSS) event status.",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "dss_status",
+        "dss_event",
+        "css_status",
+        "disease_specific_survival_status"
+      ],
+      "anti_patterns": [
+        "month",
+        "day",
+        "time",
+        "delay"
+      ]
+    },
+    "pfs_months": {
+      "profile": "oncology",
+      "ontology_id": "NCIT:C28234",
+      "ontology_label": "Progression-Free Survival",
+      "ontology_relation": "skos:relatedMatch",
+      "definition": "Progression-Free Survival (PFS) duration in months (distinct from DFS, RFS, and DRFS).",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "months",
+      "synonyms": [
+        "pfs_months",
+        "pfs_time",
+        "pfs_delay",
+        "progression_free_survival_months",
+        "pfs_days"
+      ],
+      "anti_patterns": [
+        "dfs",
+        "rfs",
+        "drfs",
+        "status",
+        "event"
+      ]
+    },
+    "pfs_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Progression-Free Survival (PFS) event status (distinct from DFS, RFS, and DRFS).",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "pfs_status",
+        "pfs_event",
+        "progression_free_status"
+      ],
+      "anti_patterns": [
+        "dfs",
+        "rfs",
+        "drfs",
+        "month",
+        "day",
+        "time",
+        "delay"
+      ]
+    },
+    "dfs_months": {
+      "profile": "oncology",
+      "ontology_id": "NCIT:C17751",
+      "ontology_label": "Disease-Free Survival",
+      "ontology_relation": "skos:relatedMatch",
+      "definition": "Disease-Free Survival (DFS) duration in months after curative intervention (distinct from PFS, RFS, and DRFS).",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "months",
+      "synonyms": [
+        "dfs_months",
+        "dfs_time",
+        "dfs_delay",
+        "disease_free_months",
+        "disease_free_survival_months",
+        "dfs_days"
+      ],
+      "anti_patterns": [
+        "pfs",
+        "rfs",
+        "drfs",
+        "status",
+        "event"
+      ]
+    },
+    "dfs_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Disease-Free Survival (DFS) event status (distinct from PFS, RFS, and DRFS).",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "dfs_status",
+        "dfs_event",
+        "disease_free_status"
+      ],
+      "anti_patterns": [
+        "pfs",
+        "rfs",
+        "drfs",
+        "month",
+        "day",
+        "time",
+        "delay"
+      ]
+    },
+    "rfs_months": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Recurrence-Free / Relapse-Free Survival (RFS) duration in months (distinct from PFS, DFS, and DRFS).",
+      "expected_dtype": [
+        "numeric"
+      ],
+      "unit": "months",
+      "synonyms": [
+        "rfs_months",
+        "rfs_time",
+        "rfs_delay",
+        "rfs_delay_months",
+        "relapse_free_survival_months",
+        "recurrence_free_survival_months",
+        "rfs_days"
+      ],
+      "anti_patterns": [
+        "pfs",
+        "dfs",
+        "drfs",
+        "status",
+        "event"
+      ]
+    },
+    "rfs_status": {
+      "profile": "oncology",
+      "ontology_id": "",
+      "ontology_label": "",
+      "ontology_relation": "",
+      "definition": "Recurrence-Free / Relapse-Free Survival (RFS) event status (distinct from PFS, DFS, and DRFS).",
+      "expected_dtype": [
+        "categorical",
+        "boolean"
+      ],
+      "synonyms": [
+        "rfs_status",
+        "rfs_event",
+        "relapse_free_status",
+        "recurrence_free_status"
+      ],
+      "anti_patterns": [
+        "pfs",
+        "dfs",
+        "drfs",
+        "month",
+        "day",
+        "time",
+        "delay"
+      ]
+    }
+  }
+}

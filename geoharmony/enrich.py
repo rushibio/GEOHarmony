@@ -1,3 +1,4 @@
+import requests
 import re
 from typing import Dict, Tuple
 
@@ -57,11 +58,11 @@ def _resolve_biblio_from_europepmc(study_info: Dict) -> Tuple[str, str, str]:
 
     query = " OR ".join(f'"{a}"' for a in accs)
     try:
-        resp = HTTP_SESSION.get(
+        resp = requests.get(
             EUROPE_PMC_URL,
             params={"query": query, "format": "json", "resultType": "lite", "pageSize": "10"},
             headers=HEADERS,
-            timeout=15,
+            timeout=(4, 6),
         )
         if resp.status_code != 200:
             return "", "", ""

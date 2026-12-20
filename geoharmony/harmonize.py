@@ -1,10 +1,12 @@
+import hashlib
 import json
 import os
 import re
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple
 
 import pandas as pd
+from pydantic import BaseModel, Field
 from rapidfuzz import fuzz
 
 from .config import (
@@ -19,7 +21,15 @@ from .config import (
     TECHNICAL_BOILERPLATE_COLS,
     get_cache_dir,
 )
+from .custom_vars import CustomVarSpec, match_custom_var_tier1
 from .ingest import clean_missing
+from .registry import (
+    get_ontology_info,
+    get_prompt_definitions,
+    is_anti_pattern,
+    is_dtype_compatible,
+    match_registry_synonym,
+)
 
 _DISCOVERED_MODELS: List[str] = []
 
@@ -31,6 +41,98 @@ ID_NAME_RE = re.compile(
     r"(^|_)(id|ids|accession|barcode|title|filename|file|url|link|gsm|gse|srr|srx|samn|biosample|run|sample|patient|subject|donor|case)($|_)",
     re.IGNORECASE,
 )
+KEEP_RAW_EXACT_NORMS = {
+    "mutation_count", "tbl_score", "cancer_type_detailed", "oncotree_code",
+    "cancer_type_acronym", "tumor_type", "sample_class", "sample_display_name",
+    "msi_comment", "msi_score_mantis", "msi_sensor_score", "msisensor_score",
+    "drfs_months", "drfs_status",
+}
+UNRESOLVED_SUBLOCATION_NORMS = {
+    "circumferential_location", "anterior_tumor_location", "distal_rectum_tumor",
+    "tumor_laterality", "laterality", "quadrant", "clock_position",
+}
+VALID_MSI_CATEGORICAL_VALUES = {
+    "mss", "msi", "msi-h", "msi-l", "msi-high", "msi-low", "msi_h", "msi_l",
+    "stable", "instable", "unstable", "indeterminate", "do not report",
+    "pmmr", "dmmr", "microsatellite stable", "microsatellite instable",
+    "microsatellite instability-high", "microsatellite instability-low",
+}
+
+
+class ColumnMappingItem(BaseModel):
+    raw_column: str
+    target: str = Field(description="Exact allowed target name, or KEEP_EXTRA")
+    status: Literal["equivalent", "possible_match", "distinct", "unresolved"]
+    candidate_for: Optional[str] = Field(
+        default=None,
+        description="Requested variable name when status is possible_match or unresolved; null otherwise",
+    )
+    confidence: float = Field(ge=0.0, le=1.0)
+    reason: str
+
+
+class Tier2LLMResponse(BaseModel):
+    mappings: List[ColumnMappingItem] = Field(default_factory=list)
+    study_disease: Optional[str] = None
+    patient_id_regex: Optional[str] = None
+
+
+def _sssom_provenance(
+    raw_col: str, target: str, method: str, status_lbl: str
+) -> Tuple[str, str, str, str]:
+    """
+    Returns (ontology_id, ontology_label, predicate_id, mapping_justification)
+    strictly enforcing SSSOM semantics:
+      - Never emit a predicate_id when ontology_id is empty.
+      - Never emit skos:exactMatch when the ontology term describes only a related clinical
+        endpoint (e.g., Overall Survival NCIT:C125201 for os_months duration).
+      - Downgrade specialized headers (e.g., age.at.diagnosis -> NCIT:C25150 Age) to skos:narrowMatch.
+      - Downgrade non-exact lexical/LLM/collision matches below skos:exactMatch.
+    """
+    m_low = str(method or "").lower()
+    if m_low in ("exact", "custom_exact", "registry_synonym", "custom_synonym", "rule", "rule_cbio_tmb", "rule_site_guard", "verified_source_definition"):
+        just = "semapv:LexicalMatching"
+    elif "fuzzy" in m_low:
+        just = "semapv:LexicalSimilarityThresholdMatching"
+    elif "cache" in m_low:
+        just = "semapv:MappingChaining"
+    elif "llm" in m_low:
+        just = "semapv:SemanticSimilarityThresholdMatching"
+    elif "rule_" in m_low or "collision" in m_low:
+        just = "semapv:CompositeMatching"
+    else:
+        just = ""
+
+    if status_lbl not in ("Recognised", "Possible match") or "collision_preserved" in m_low:
+        return "", "", "", just
+
+    ont_id, ont_label, base_rel = get_ontology_info(target)
+    if not ont_id:
+        return "", "", "", just
+
+    if status_lbl == "Possible match":
+        return ont_id, ont_label, "skos:relatedMatch", just
+
+    norm_raw = _clean_col_name(raw_col)
+
+    # Special case: exact 'vital_status' truly equals NCIT:C25717 (Vital Status)
+    if target == "os_status" and norm_raw == "vital_status":
+        return ont_id, ont_label, "skos:exactMatch", just
+
+    # Specialized age columns (e.g., age_at_diagnosis) are narrower than general NCIT:C25150 (Age)
+    if target == "age" and norm_raw != "age" and any(
+        tok in norm_raw for tok in ("diagnosis", "index", "collection", "surgery", "enrollment", "onset")
+    ):
+        return ont_id, ont_label, "skos:narrowMatch", just
+
+    # If the ontology term is only a related endpoint (e.g. os_months -> Overall Survival) or closeMatch, keep that bound
+    if base_rel != "skos:exactMatch":
+        return ont_id, ont_label, base_rel, just
+
+    # Even when base_rel == skos:exactMatch, require exact lexical match (downgrade synonyms/fuzzy/LLM to skos:closeMatch)
+    if m_low == "exact":
+        return ont_id, ont_label, "skos:exactMatch", just
+    return ont_id, ont_label, "skos:closeMatch", just
 
 
 def _cache_path() -> str:
@@ -99,7 +201,9 @@ def resolve_gemini_models(client) -> List[str]:
     return list(_DISCOVERED_MODELS)
 
 
-def _call_gemini_json(prompt: str) -> Tuple[Optional[Dict], str, Optional[str]]:
+def _call_gemini_json(
+    prompt: str, response_schema=None
+) -> Tuple[Optional[Dict], str, Optional[str]]:
     api_key = get_api_key()
     if not api_key:
         return None, "", "No API key"
@@ -112,20 +216,28 @@ def _call_gemini_json(prompt: str) -> Tuple[Optional[Dict], str, Optional[str]]:
     last_err = None
 
     for model_name in models_to_try:
+        use_schema = response_schema is not None
         for attempt in range(2):
             try:
+                cfg_kwargs = {"response_mime_type": "application/json", "temperature": 0.0}
+                if use_schema:
+                    cfg_kwargs["response_schema"] = response_schema
                 resp = client.models.generate_content(
                     model=model_name,
                     contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.0,
-                    ),
+                    config=types.GenerateContentConfig(**cfg_kwargs),
                 )
-                return json.loads(resp.text), model_name, None
+                raw_obj = json.loads(resp.text)
+                if response_schema is not None:
+                    validated = response_schema.model_validate(raw_obj)
+                    return validated.model_dump(), model_name, None
+                return raw_obj, model_name, None
             except Exception as e:
                 last_err = f"{model_name}: {str(e)[:180]}"
                 err_low = str(e).lower()
+                if use_schema and ("schema" in err_low or "400" in err_low or "invalid_argument" in err_low):
+                    use_schema = False
+                    continue
                 if any(tok in err_low for tok in ("503", "429", "unavailable", "resource_exhausted", "overloaded")):
                     wait_s = attempt + 1
                     print(f"  [Tier 2 {model_name} busy (attempt {attempt + 1}/2); retrying in {wait_s}s...]")
@@ -163,9 +275,14 @@ Return ONLY valid JSON mapping each exact filename to "KEEP" or "SKIP".
 def _load_cache() -> Dict:
     p = _cache_path()
     if os.path.exists(p):
-        with open(p, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return {"headers": {}}
+        try:
+            data = json.loads(open(p, "r", encoding="utf-8").read())
+            data.setdefault("headers", {})
+            data.setdefault("custom_headers", {})
+            return data
+        except Exception:
+            pass
+    return {"headers": {}, "custom_headers": {}}
 
 
 def _save_cache(cache: Dict) -> None:
@@ -183,87 +300,207 @@ def _clean_col_name(col: str) -> str:
     return s
 
 
-def _tier1_map_header(raw_col: str, cache: Dict, schema: List[str]) -> Tuple[str, str, float]:
-    norm = _clean_col_name(raw_col)
-    if norm in schema:
-        return norm, "exact", 1.0
+def _spec_hash(sp: CustomVarSpec) -> str:
+    raw = f"{sp.name}|{sp.description.lower()}|{','.join(sorted(sp.synonyms))}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:10]
 
-    if norm not in NEVER_CACHE_HEADERS and norm in cache["headers"]:
-        cached_t = cache["headers"][norm]
-        if cached_t in schema:
-            return cached_t, "cache", 0.95
+
+def _infer_dtype_bucket(series: pd.Series) -> str:
+    non_null = series.dropna().astype(str).str.strip()
+    if non_null.empty:
+        return "empty"
+    uniq_low = {v.lower() for v in non_null.unique()}
+    bool_tokens = {
+        "0", "1", "0.0", "1.0", "yes", "no", "true", "false",
+        "y", "n", "pos", "neg", "positive", "negative",
+    }
+    if uniq_low.issubset(bool_tokens):
+        return "boolean"
+    if pd.to_numeric(non_null, errors="coerce").notna().mean() > 0.80:
+        return "numeric"
+    return "categorical"
+
+
+def _get_source_definition_text(col: str, col_defs: Dict[str, Dict[str, str]]) -> str:
+    if not col_defs:
+        return ""
+    entry = col_defs.get(col) or col_defs.get(col.upper()) or col_defs.get(col.lower())
+    if not entry:
+        return ""
+    parts = [p for p in (entry.get("display_name", ""), entry.get("description", "")) if p]
+    return " — ".join(dict.fromkeys(parts))
+
+
+def _profile_column_for_llm(series: pd.Series, source_def: str = "") -> Dict:
+    non_null = series.dropna().astype(str).str.strip()
+    non_null = non_null[non_null != ""]
+    examples = [v[:60] for v in non_null.unique()[:5].tolist()]
+    prof = {
+        "dtype": _infer_dtype_bucket(series),
+        "n_unique": int(non_null.nunique()),
+        "pct_filled": round(float(len(non_null) / max(1, len(series))), 2),
+        "examples": examples,
+    }
+    if source_def:
+        prof["source_definition"] = source_def[:220]
+    return prof
+
+
+def _is_numeric_series(series: pd.Series) -> bool:
+    return _infer_dtype_bucket(series) == "numeric"
+
+
+def _verify_msi_type_against_definition(
+    col: str, series: pd.Series, source_def: str
+) -> Tuple[bool, str]:
+    """
+    Verifies whether an 'MSI_TYPE' column is semantically equivalent to categorical msi_status
+    by checking BOTH its authoritative source definition AND its observed categorical values.
+    """
+    non_null = series.dropna().astype(str).str.strip()
+    non_null = non_null[non_null != ""]
+    if non_null.empty or _infer_dtype_bucket(series) != "categorical":
+        return False, "MSI_TYPE has no categorical values to verify."
+
+    uniq_low = {v.lower() for v in non_null.unique()}
+    vals_ok = bool(uniq_low) and uniq_low.issubset(VALID_MSI_CATEGORICAL_VALUES)
+    def_ok = bool(source_def) and bool(
+        re.search(r"\b(msi|microsatellite|msisensor|mismatch[\s\-]?repair|mmr)\b", source_def, re.IGNORECASE)
+    )
+    if def_ok and vals_ok:
+        return True, f"Verified against source definition ({source_def[:140]})"
+    if not def_ok:
+        return False, f"Source definition missing or unverified for '{col}'; cannot assume equivalence to msi_status."
+    return False, f"Observed values {sorted(uniq_low)[:4]} do not match standard categorical MSI states."
+
+
+def _reject_semantic_mismatch(norm: str, target: str, series: pd.Series) -> Optional[str]:
+    if norm in KEEP_RAW_EXACT_NORMS:
+        return f"Preserved '{norm}' as distinct raw attribute instead of colliding with '{target}'"
+    if is_anti_pattern(norm, target):
+        return f"Preserved '{norm}' separately (blocked by registry anti-pattern for '{target}')"
+    if target == "tmb_value" and ("mutation_count" in norm or norm.endswith("_count")):
+        return "Raw mutation count kept separate from normalized TMB (mut/Mb)"
+    if target == "msi_status":
+        if any(tok in norm for tok in ("score", "mantis", "sensor", "comment")) or _is_numeric_series(series):
+            return "Continuous MSI score or free-text comment kept separate from categorical msi_status"
+    return None
+
+
+def _tier1_map_header(
+    raw_col: str, dtype_bucket: str, cache: Dict, schema: List[str]
+) -> Tuple[str, str, float, str]:
+    norm = _clean_col_name(raw_col)
+    if norm in schema and not is_anti_pattern(norm, norm) and is_dtype_compatible(norm, dtype_bucket):
+        return norm, "exact", 1.0, "Exact schema header match"
+
+    reg_t, reg_m, reg_c, reg_r = match_registry_synonym(norm, dtype_bucket, schema)
+    if reg_t:
+        return reg_t, reg_m, reg_c, reg_r
+
+    typed_key = f"{norm}::{dtype_bucket}"
+    if norm not in NEVER_CACHE_HEADERS and typed_key in cache.get("headers", {}):
+        cached_t = cache["headers"][typed_key]
+        if cached_t in schema and not is_anti_pattern(norm, cached_t) and is_dtype_compatible(cached_t, dtype_bucket):
+            return cached_t, "cache", 0.95, f"Cached mapping '{typed_key}' -> '{cached_t}'"
 
     for pattern, target in HEADER_RULES:
         if target in schema and re.match(pattern, norm):
-            return target, "rule", 0.98
+            if is_anti_pattern(norm, target) or not is_dtype_compatible(target, dtype_bucket):
+                continue
+            return target, "rule", 0.98, f"Matched deterministic rule for '{target}'"
 
     if len(norm) >= 5 and norm not in NEVER_CACHE_HEADERS:
         best_t, best_s = None, 0
         for target in schema:
             if target in ("dataset_id", "sample_id", "source_file", "platform"):
                 continue
+            if is_anti_pattern(norm, target) or not is_dtype_compatible(target, dtype_bucket):
+                continue
             sc = fuzz.ratio(norm, target)
             if sc > best_s:
                 best_t, best_s = target, sc
         if best_s >= 88:
-            return best_t, "fuzzy", round(best_s / 100.0, 2)
+            return best_t, "fuzzy", round(best_s / 100.0, 2), f"Fuzzy header match ({best_s}%)"
 
-    return "", "unmapped", 0.0
+    return "", "unmapped", 0.0, ""
 
 
 def _tier2_llm_map_headers(
-    unknown_cols: Dict[str, List[str]],
+    unknown_profiles: Dict[str, Dict],
     study_info: Dict,
     schema: List[str],
     sample_titles_for_patient_id: List[str],
+    custom_var_specs: Sequence[CustomVarSpec] = (),
+    exclude_targets: Sequence[str] = (),
 ) -> Tuple[Dict[str, Dict], Optional[str], Optional[str], str, Optional[str]]:
-    if not get_api_key() or (not unknown_cols and not sample_titles_for_patient_id):
+    if not get_api_key() or (not unknown_profiles and not sample_titles_for_patient_id):
         return {}, None, None, "", None
 
-    allowed_targets = [
+    excluded_set = set(exclude_targets or ())
+    allowed_core = [
         c for c in schema
-        if c not in ("dataset_id", "sample_id", "platform", "source_file")
+        if c not in ("dataset_id", "sample_id", "platform", "source_file") and c not in excluded_set
     ]
+    custom_block = {
+        sp.name: (sp.description or f"Researcher-requested variable '{sp.name}'")
+        for sp in custom_var_specs
+        if sp.name not in allowed_core and sp.name not in excluded_set
+    }
+    allowed_targets = allowed_core + list(custom_block.keys())
+    defs_map = get_prompt_definitions(allowed_core)
+
+    custom_instr = ""
+    if custom_block:
+        custom_instr = f"""
+Researcher-defined variables of interest (check carefully whether any column is an equivalent match OR a possible_match):
+{json.dumps(custom_block, indent=2)}
+"""
 
     prompt = f"""You are a clinical bioinformatics metadata harmonizer.
 Study title: {study_info.get("title", "")}
 Study summary: {study_info.get("summary", "")[:500]}
 
-Allowed target schema columns:
-{json.dumps(allowed_targets)}
-
+Allowed target schema columns (with canonical definitions & expected dtypes):
+{json.dumps({t: defs_map.get(t, custom_block.get(t, t)) for t in allowed_targets}, indent=2)}
+{custom_instr}
 Tasks:
-1. Map each incoming raw column below (shown with up to 5 unique non-missing values) to ONE allowed target column, OR "KEEP_EXTRA" if none fits cleanly.
-   - Use BOTH the column name AND the example values (e.g., a column "condition" with ["Normal", "Tumor"] maps to "sample_type"; "group" with ["MRD+", "MRD-"] maps to "mrd_status").
-   - Map anatomical locations (e.g. "Colon,Right,Cecum", "Left colon") to "tissue"; map disease names (e.g. "Colorectal cancer") to "disease"; map specimen states (e.g. "Normal", "Primary tumor", "Metastasis") to "sample_type".
-   - Never force a bad match (molecular subtypes, gene mutations, or assay/molecule labels belong in "KEEP_EXTRA").
-   - Never merge survival endpoints: map OS to os_*, DSS/CSS to dss_*, and PFS/DFS/RFS to pfs_*.
-   - Never map individual T, N, or M sub-components (tnm.t, tnm.n, tnm.m, pT, pN, pM, pathologic_T/N/M) to "stage"; send them to "KEEP_EXTRA".
-   - Never map batch, center, hospital, cohort, dataset, or plate columns to "patient_id"; send them to "KEEP_EXTRA".
-2. Extract "study_disease": the standardized primary disease/condition studied (e.g., "colorectal cancer", "Alzheimer disease") from the title/summary, or null if unclear.
-3. Inspect "sample_titles_for_patient_id" below. If they clearly encode a recurring patient/donor ID, return a Python regex with ONE capturing group in "patient_id_regex" that captures ONLY the patient stem (EXCLUDING trailing sample/tissue indices like -1, -2, _T, _N; e.g. for "AMC_2-1" return "(AMC_\\\\d+)"). Return null if no clear pattern exists.
+1. Evaluate each incoming column profile (with dtype, n_unique, pct_filled, examples, and source_definition when available) and emit ONE entry in "mappings":
+   - status="equivalent": clearly represents one of the allowed target columns (check header name, source_definition, AND dtype/values). Set target to that exact allowed name.
+   - status="possible_match": potentially relates to a target/requested variable, but evidence is incomplete or definitions differ. Set target="KEEP_EXTRA" and candidate_for="<target_name>".
+   - status="unresolved": ambiguous/cryptic column or sub-attribute whose equivalence cannot be verified (if it might relate to a requested variable, set candidate_for="<var_name>"; otherwise null). Set target="KEEP_EXTRA".
+   - status="distinct": clearly represents a different variable not in allowed targets. Set target="KEEP_EXTRA" and candidate_for=null.
 
-Incoming columns:
-{json.dumps(unknown_cols, indent=2)}
+Strict scientific rules:
+- Never invent meaning or infer equivalence merely from similar names (e.g., continuous numeric MSI scores are NOT categorical msi_status; raw mutation_count is NOT normalized tmb_value).
+- NEVER merge distinct survival endpoints: map OS -> os_*, DSS/CSS -> dss_*, PFS -> pfs_*, DFS -> dfs_*, and RFS/Relapse-Free -> rfs_*. Keep DRFS (distant recurrence-free survival) and MFS (metastasis-free) separate — NEVER mark DRFS as equivalent to DFS.
+- Map ONLY anatomical organs/tissues of origin to "tissue". NEVER map intra-organ orientation or position descriptors (e.g., circumferential_location, anterior/posterior, laterality, quadrant) to "tissue"; mark them "unresolved".
+- Never map sub-detail columns (*.dna, *.protein, *.exon, *.count, *.units) onto a status/mutation variable.
+- Never map individual T, N, or M sub-components (tnm.t, tnm.n, tnm.m, pT, pN, pM) to "stage".
+- Never map batch, center, hospital, cohort, dataset, or plate columns to "patient_id".
+
+2. Extract "study_disease": standardized primary disease/condition studied from title/summary, or null if unclear.
+3. Inspect "sample_titles_for_patient_id". If they encode a recurring patient/donor ID, return a Python regex with ONE capturing group in "patient_id_regex" capturing ONLY the patient stem (excluding trailing sample indices like -1, -2, _T, _N). Otherwise null.
+
+Incoming column profiles:
+{json.dumps(unknown_profiles, indent=2)}
 
 sample_titles_for_patient_id:
 {json.dumps(sample_titles_for_patient_id, indent=2)}
-
-Return ONLY valid JSON with this exact shape:
-{{
-  "column_mappings": {{
-    "<raw_column>": {{"target": "<allowed_target_or_KEEP_EXTRA>", "confidence": 0.0, "reason": "<short reason>"}}
-  }},
-  "study_disease": "<standardized disease or null>",
-  "patient_id_regex": "<python regex with 1 capturing group or null>"
-}}
 """
-    data, model_name, err = _call_gemini_json(prompt)
+    data, model_name, err = _call_gemini_json(prompt, response_schema=Tier2LLMResponse)
     if err or not isinstance(data, dict):
         print(f"  [Tier 2 LLM failed across all models: {err}]")
         return {}, None, None, "", err
+
+    col_map: Dict[str, Dict] = {}
+    for item in data.get("mappings", []):
+        rc = item.get("raw_column")
+        if rc in unknown_profiles:
+            col_map[rc] = item
+
     return (
-        data.get("column_mappings", {}),
+        col_map,
         data.get("study_disease"),
         data.get("patient_id_regex"),
         model_name,
@@ -438,9 +675,16 @@ def harmonize_dataset(
     study_info: Dict,
     use_llm: bool = True,
     profile: str = "oncology",
+    custom_vars: Optional[Sequence[CustomVarSpec]] = None,
 ) -> Tuple[pd.DataFrame, List[Dict], List[Dict], str]:
     dataset_id = study_info["dataset_id"]
     schema = PROFILES.get(profile, CORE_SCHEMA)
+    custom_specs = list(custom_vars or [])
+    custom_by_name = {sp.name: sp for sp in custom_specs}
+    custom_only_names = [sp.name for sp in custom_specs if sp.name not in schema]
+    allowed_all = set(schema) | set(custom_only_names)
+    col_defs = study_info.get("column_definitions") or {}
+
     cache = _load_cache()
     mapping_log = []
     review_items = []
@@ -451,17 +695,95 @@ def harmonize_dataset(
     }
     candidate_cols = [c for c in raw_df.columns if c not in skip_meta_cols]
 
-    col_decisions = {}
-    unknown_for_llm = {}
+    # Decision tuple: (target_col_in_out, method, confidence, reason, status_label, candidate_for)
+    col_decisions: Dict[str, Tuple[str, str, float, str, str, str]] = {}
+    col_profiles: Dict[str, Dict] = {}
+    unknown_for_llm: Dict[str, Dict] = {}
 
     for col in candidate_cols:
-        target, method, conf = _tier1_map_header(col, cache, schema)
-        samples = raw_df[col].dropna().astype(str).unique()[:5].tolist()
+        src_def = _get_source_definition_text(col, col_defs)
+        prof = _profile_column_for_llm(raw_df[col], source_def=src_def)
+        col_profiles[col] = prof
+        dtype_b = prof["dtype"]
+        samples = prof["examples"]
+        norm_c = _clean_col_name(col)
+
+        # Issue 2: Intra-organ spatial/position descriptors -> preserve as Unresolved (never map to tissue)
+        if norm_c in UNRESOLVED_SUBLOCATION_NORMS:
+            col_decisions[col] = (
+                col,
+                "kept_raw_unresolved_sublocation",
+                0.0,
+                "Intra-organ position/orientation descriptor; not semantically equivalent to tissue/organ of origin; preserved unresolved.",
+                "Unresolved",
+                "",
+            )
+            continue
+
+        # Issue 1: DRFS is distinct from DFS/PFS/RFS -> preserve separately (never Recognised as DFS)
+        if norm_c in ("drfs_months", "drfs_status"):
+            if "survival" in custom_by_name:
+                col_decisions[col] = (
+                    col,
+                    "kept_raw_distinct_endpoint",
+                    0.75,
+                    "Distant recurrence-free survival (DRFS) is a distinct clinical endpoint from DFS/PFS/RFS; preserved separately.",
+                    "Possible match",
+                    "survival",
+                )
+            else:
+                col_decisions[col] = (
+                    col,
+                    "kept_raw_distinct_endpoint",
+                    1.0,
+                    "Distant recurrence-free survival (DRFS) is a distinct clinical endpoint from DFS/PFS/RFS; preserved separately.",
+                    "Distinct",
+                    "",
+                )
+            continue
+
+        if norm_c in KEEP_RAW_EXACT_NORMS:
+            col_decisions[col] = (col, "kept_raw_protected_attr", 1.0, f"Preserved distinct attribute '{col}' raw", "Distinct", "")
+            continue
+
+        # Issue 3: Verify MSI_TYPE against authoritative source definition + observed categorical MSI values
+        if norm_c == "msi_type" and "msi_status" in schema:
+            ok_msi, msi_reason = _verify_msi_type_against_definition(col, raw_df[col], src_def)
+            if ok_msi:
+                col_decisions[col] = ("msi_status", "verified_source_definition", 0.95, msi_reason, "Recognised", "")
+            else:
+                col_decisions[col] = (
+                    col,
+                    "unverified_msi_type",
+                    0.60,
+                    msi_reason,
+                    "Possible match" if ("msi" in custom_by_name or "msi_status" in custom_by_name) else "Unresolved",
+                    "msi_status",
+                )
+                review_items.append({
+                    "dataset_id": dataset_id,
+                    "source_file": str(raw_df["source_file"].iloc[0]),
+                    "issue_type": "unverified_source_definition",
+                    "raw_column": col,
+                    "details": msi_reason,
+                })
+            continue
+
+        if norm_c == "tmb_nonsynonymous" and "tmb_value" in schema:
+            col_decisions[col] = ("tmb_value", "rule_cbio_tmb", 0.99, "Standardized cBioPortal TMB (mut/Mb)", "Recognised", "")
+            continue
+
+        target, method, conf, reason = _tier1_map_header(col, dtype_b, cache, schema)
+        if target:
+            reject_msg = _reject_semantic_mismatch(norm_c, target, raw_df[col])
+            if reject_msg:
+                col_decisions[col] = (col, "kept_raw_semantic_guard", 0.0, reject_msg, "Distinct", "")
+                continue
 
         if target == "tissue" and samples:
             joined = " ".join(samples).lower()
             if re.search(r"\b(cancer|carcinoma|leukemia|lymphoma|melanoma|sarcoma|disease|syndrome)\b", joined):
-                target = ""
+                target, method, conf, reason = "", "unmapped", 0.0, ""
 
         if target == "sample_type" and samples:
             joined = " ".join(samples).lower()
@@ -474,17 +796,29 @@ def harmonize_dataset(
                 joined,
             ))
             if has_site and not has_state:
-                target, method, conf = "tissue", "rule_site_guard", 0.95
+                target, method, conf, reason = "tissue", "rule_site_guard", 0.95, "Anatomical site guard"
 
         if target == "patient_id" and raw_df[col].notna().mean() < 0.50:
-            col_decisions[col] = (col, "kept_raw_sparse_patient_guard", 0.0)
+            col_decisions[col] = (col, "kept_raw_sparse_patient_guard", 0.0, "Populated on <50% of rows; not a cohort patient_id", "Distinct", "")
             continue
-        if target:
-            col_decisions[col] = (target, method, conf)
-        elif samples:
-            unknown_for_llm[col] = samples
 
-    mapped_targets = {t for t, _, _ in col_decisions.values()}
+        if not target and custom_specs:
+            ct, cm, cc, cr = match_custom_var_tier1(col, custom_specs)
+            if not ct:
+                for sp in custom_specs:
+                    ckey = f"{_spec_hash(sp)}::{norm_c}::{dtype_b}"
+                    if norm_c not in NEVER_CACHE_HEADERS and cache.get("custom_headers", {}).get(ckey) == sp.name:
+                        ct, cm, cc, cr = sp.name, "custom_cache", 0.95, f"Cached custom variable '{sp.name}' ({dtype_b})"
+                        break
+            if ct:
+                target, method, conf, reason = ct, cm, cc, cr
+
+        if target:
+            col_decisions[col] = (target, method, conf, reason, "Recognised", "")
+        elif samples:
+            unknown_for_llm[col] = prof
+
+    mapped_targets = {t for t, _, _, _, st, _ in col_decisions.values() if st == "Recognised"}
     need_patient_id = "patient_id" not in mapped_targets
 
     sample_titles_probe = []
@@ -500,10 +834,17 @@ def harmonize_dataset(
     patient_id_regex = None
 
     if use_llm and (unknown_for_llm or sample_titles_probe):
+        filled_scalars = sorted(t for t in mapped_targets if t not in MULTI_VALUE_TARGETS)
+        unresolved_custom_specs = [sp for sp in custom_specs if sp.name not in mapped_targets]
         llm_cols, study_disease, patient_id_regex, model_used, llm_err = _tier2_llm_map_headers(
-            unknown_for_llm, study_info, schema, sample_titles_probe
+            unknown_for_llm,
+            study_info,
+            schema,
+            sample_titles_probe,
+            custom_var_specs=unresolved_custom_specs,
+            exclude_targets=filled_scalars,
         )
-        if study_disease:
+        if study_disease and not study_info.get("study_disease"):
             study_info["study_disease"] = study_disease
         if llm_err:
             review_items.append({
@@ -513,51 +854,119 @@ def harmonize_dataset(
                 "raw_column": ", ".join(list(unknown_for_llm.keys())[:5]),
                 "details": f"Tier 2 LLM failed after retries/fallbacks ({llm_err}); Tier 1 results only.",
             })
+
         cache_dirty = False
         for col, info in llm_cols.items():
-            target = info.get("target", "KEEP_EXTRA")
+            target = str(info.get("target") or "KEEP_EXTRA").strip()
+            llm_status = str(info.get("status") or "distinct").strip().lower()
+            cand_for = str(info.get("candidate_for") or "").strip()
             conf = float(info.get("confidence", 0.0))
+            reason = str(info.get("reason", "") or "").strip()
             norm = _clean_col_name(col)
-            if target in schema and conf >= 0.75:
+            dtype_b = col_profiles[col]["dtype"]
+
+            is_custom_target = target in custom_only_names
+            min_accept = 0.85 if (is_custom_target or target == "tissue") else 0.80
+
+            if llm_status == "equivalent" and target in allowed_all and conf >= min_accept:
+                if target in filled_scalars:
+                    col_decisions[col] = (col, "kept_raw_target_already_filled", conf, f"'{target}' already resolved in Tier 1; kept '{col}' raw", "Distinct", "")
+                    continue
+
                 if target == "tissue":
-                    joined_u = " ".join(unknown_for_llm.get(col, [])).lower()
+                    joined_u = " ".join(col_profiles[col]["examples"]).lower()
                     has_dis = bool(re.search(r"\b(cancer|carcinoma|leukemia|lymphoma|melanoma|sarcoma|disease|syndrome)\b", joined_u))
                     has_org = bool(re.search(r"\b(colon|cecum|sigmoid|rectum|liver|lung|brain|breast|mucosa|blood|plasma)\b", joined_u))
                     if has_dis and not has_org:
                         target = "disease"
 
-                # Deterministic guards against T/N/M -> stage and batch/center -> patient_id
-                if target == "stage" and re.match(r"^(?:tnm|pathologic|clinical|ajcc|p|c)?_?[tnm](?:_stage|_status|_category)?$", norm):
-                    col_decisions[col] = (col, "kept_raw_tnm_guard", conf)
+                if (not is_custom_target) and is_anti_pattern(norm, target):
+                    st_blk = "Unresolved" if target == "tissue" else "Distinct"
+                    col_decisions[col] = (col, "kept_raw_anti_pattern_guard", conf, f"'{col}' blocked by registry anti-pattern for '{target}'", st_blk, "")
                     continue
-                if target == "patient_id" and re.search(r"(?:^|_)(batch|center|centre|hospital|cohort|dataset|plate|chip|cluster|subtype|series)(?:$|_)", norm):
-                    col_decisions[col] = (col, "kept_raw_patient_guard", conf)
+                if (not is_custom_target) and not is_dtype_compatible(target, dtype_b):
+                    col_decisions[col] = (col, "kept_raw_dtype_guard", conf, f"Column dtype '{dtype_b}' incompatible with '{target}'", "Distinct", "")
+                    continue
+
+                reject_msg = _reject_semantic_mismatch(norm, target, raw_df[col])
+                if reject_msg:
+                    col_decisions[col] = (col, "kept_raw_semantic_guard", conf, reject_msg, "Distinct", "")
+                    continue
+                if target == "stage" and re.match(r"^(?:tnm|pathologic|clinical|ajcc|p|c)?_?[tnm](?:_stage|_status|_category)?$", norm):
+                    col_decisions[col] = (col, "kept_raw_tnm_guard", conf, "T/N/M sub-component preserved separately", "Distinct", "")
                     continue
                 if target == "patient_id" and raw_df[col].notna().mean() < 0.50:
-                    col_decisions[col] = (col, "kept_raw_sparse_patient_guard_t2", conf)
+                    col_decisions[col] = (col, "kept_raw_sparse_patient_guard_t2", conf, "Populated on <50% of rows; kept raw", "Distinct", "")
                     continue
-                col_decisions[col] = (target, f"llm:{model_used}", conf)
+                if target == "patient_id" and re.search(r"(?:^|_)(batch|center|centre|hospital|cohort|dataset|plate|chip|cluster|subtype|series)(?:$|_)", norm):
+                    col_decisions[col] = (col, "kept_raw_patient_guard", conf, "Grouping column blocked from patient_id", "Distinct", "")
+                    continue
+                if is_custom_target and re.search(r"(?:^|_)(dna|protein|exon|exon_number|cds|aa|codon|allele|vaf)(?:$|_)", norm) and not re.search(r"(?:^|_)(dna|protein|exon|cds|aa|codon|vaf)(?:$|_)", target):
+                    col_decisions[col] = (col, "kept_raw_subdetail_guard", conf, "Mutation/assay sub-detail preserved separately", "Distinct", "")
+                    continue
+
+                method_tag = f"llm_custom:{model_used}" if is_custom_target else f"llm:{model_used}"
+                col_decisions[col] = (target, method_tag, conf, reason, "Recognised", "")
+
                 if norm not in NEVER_CACHE_HEADERS and conf >= 0.85:
-                    cache["headers"][norm] = target
-                    cache_dirty = True
+                    if is_custom_target and target in custom_by_name:
+                        ckey = f"{_spec_hash(custom_by_name[target])}::{norm}::{dtype_b}"
+                        cache["custom_headers"][ckey] = target
+                        cache_dirty = True
+                    elif not is_custom_target:
+                        cache["headers"][f"{norm}::{dtype_b}"] = target
+                        cache_dirty = True
+
                 if conf < 0.85:
                     review_items.append({
                         "dataset_id": dataset_id,
                         "source_file": str(raw_df["source_file"].iloc[0]),
                         "issue_type": "low_confidence_llm_mapping",
                         "raw_column": col,
-                        "details": f"Mapped to '{target}' (conf={conf:.2f}): {info.get('reason', '')}",
+                        "details": f"Mapped to '{target}' (conf={conf:.2f}): {reason}",
                     })
+
+            elif (
+                llm_status == "possible_match"
+                or (llm_status == "equivalent" and target in allowed_all and 0.55 <= conf < min_accept)
+            ):
+                resolved_cand = cand_for if cand_for in allowed_all else (target if target in allowed_all else "")
+                col_decisions[col] = (
+                    col,
+                    f"llm_possible_match:{model_used}",
+                    conf,
+                    reason or "Possible match; insufficient evidence for auto-mapping",
+                    "Possible match",
+                    resolved_cand,
+                )
+                if resolved_cand in custom_by_name:
+                    review_items.append({
+                        "dataset_id": dataset_id,
+                        "source_file": str(raw_df["source_file"].iloc[0]),
+                        "issue_type": "possible_custom_var_match",
+                        "raw_column": col,
+                        "details": f"Possible match for '{resolved_cand}' (conf={conf:.2f}); kept raw: {reason}",
+                    })
+
+            elif llm_status == "unresolved":
+                col_decisions[col] = (
+                    col,
+                    f"llm_unresolved:{model_used}",
+                    conf,
+                    reason or "Insufficient evidence to verify meaning",
+                    "Unresolved",
+                    cand_for if cand_for in allowed_all else "",
+                )
+
             else:
-                # Keep exact original raw header untouched
-                col_decisions[col] = (col, "kept_raw", conf)
+                col_decisions[col] = (col, "kept_raw", conf, reason or "Kept original raw header", "Distinct", "")
+
         if cache_dirty:
             _save_cache(cache)
 
     out = pd.DataFrame(index=raw_df.index)
     out["dataset_id"] = raw_df["dataset_id"]
     out["sample_id"] = raw_df["sample_id"]
-    # Always preserve the exact untouched sample title for downstream joins (matrices/FASTQ/chemo files)
     if "_geo_title" in raw_df.columns:
         out["raw_sample_title"] = raw_df["_geo_title"]
     out["platform"] = raw_df["platform"]
@@ -565,15 +974,18 @@ def harmonize_dataset(
 
     target_sources: Dict[str, List[str]] = {}
     for col in candidate_cols:
-        target, method, conf = col_decisions.get(col, (col, "kept_raw", 0.0))
-        mapping_log.append({
-            "dataset_id": dataset_id,
-            "source_file": str(raw_df["source_file"].iloc[0]),
-            "raw_column": col,
-            "target_column": target,
-            "method": method,
-            "confidence": conf,
-        })
+        target, method, conf, reason, status_lbl, cand_for = col_decisions.get(
+            col, (col, "kept_raw", 0.0, "Kept original raw header", "Distinct", "")
+        )
+        prof = col_profiles.get(col, {"dtype": "unknown", "examples": []})
+
+        # Issue 5: Resolve scalar collisions BEFORE logging so collision-preserved columns
+        # are NEVER recorded as Recognised equivalents of the target column.
+        log_target = target
+        log_method = method
+        log_status = status_lbl
+        log_cand = cand_for
+        log_reason = reason
 
         if target in out.columns:
             prev_cols = target_sources.get(target, [])
@@ -581,16 +993,19 @@ def harmonize_dataset(
                 out[target] = _merge_multi_value(
                     out[target], raw_df[col], prev_cols[0], col, already_labeled=(len(prev_cols) > 1)
                 )
+                target_sources.setdefault(target, []).append(col)
             else:
                 both_present = out[target].notna() & raw_df[col].notna()
                 has_conflict = bool((out.loc[both_present, target].astype(str) != raw_df.loc[both_present, col].astype(str)).any())
                 if has_conflict and prev_cols:
-                    # Preserve the colliding source column verbatim rather than dropping/silently overwriting it
+                    # Preserve colliding column separately without overwriting or mixing into out[target]
                     if col != target and col not in out.columns:
                         out[col] = raw_df[col]
-                    # Never mix conflicting patient_id namespaces; keep primary only and flag
-                    if target != "patient_id":
-                        out[target] = out[target].combine_first(raw_df[col])
+                    log_target = col
+                    log_method = f"{method}|collision_preserved"
+                    log_status = "Possible match"
+                    log_cand = target
+                    log_reason = f"Collision with '{prev_cols[0]}' on '{target}'; preserved separately as '{col}'."
                     review_items.append({
                         "dataset_id": dataset_id,
                         "source_file": str(raw_df["source_file"].iloc[0]),
@@ -600,16 +1015,34 @@ def harmonize_dataset(
                     })
                 else:
                     out[target] = out[target].combine_first(raw_df[col])
-            target_sources.setdefault(target, []).append(col)
+                    target_sources.setdefault(target, []).append(col)
         else:
             out[target] = raw_df[col]
             target_sources[target] = [col]
 
-    for c in schema:
+        ont_id, ont_label, pred_id, map_just = _sssom_provenance(col, log_target, log_method, log_status)
+        mapping_log.append({
+            "dataset_id": dataset_id,
+            "source_file": str(raw_df["source_file"].iloc[0]),
+            "raw_column": col,
+            "target_column": log_target,
+            "ontology_id": ont_id,
+            "ontology_label": ont_label,
+            "predicate_id": pred_id,
+            "mapping_justification": map_just,
+            "method": log_method,
+            "confidence": conf,
+            "status": log_status,
+            "candidate_for": log_cand,
+            "dtype": prof["dtype"],
+            "sample_values": "; ".join(prof["examples"][:4]),
+            "reason": log_reason,
+        })
+
+    for c in schema + custom_only_names:
         if c not in out.columns:
             out[c] = pd.NA
 
-    # Additive inferred_patient_id (never overwrites raw sample/patient IDs)
     if out["patient_id"].isna().all() and patient_id_regex and "_geo_title" in raw_df.columns:
         extracted_pts = _extract_patient_id_by_regex(raw_df["_geo_title"], patient_id_regex)
         if extracted_pts is not None:
@@ -619,8 +1052,17 @@ def harmonize_dataset(
                 "source_file": str(raw_df["source_file"].iloc[0]),
                 "raw_column": f"_geo_title (regex: {patient_id_regex})",
                 "target_column": "inferred_patient_id",
+                "ontology_id": "",
+                "ontology_label": "",
+                "predicate_id": "",
+                "mapping_justification": "semapv:SemanticSimilarityThresholdMatching",
                 "method": f"llm_title_regex:{model_used}",
                 "confidence": 0.85,
+                "status": "Recognised",
+                "candidate_for": "",
+                "dtype": "categorical",
+                "sample_values": "",
+                "reason": "Extracted recurring patient stem from sample titles",
             })
 
     if out["sample_type"].isna().all():
@@ -637,11 +1079,19 @@ def harmonize_dataset(
                 "source_file": str(raw_df["source_file"].iloc[0]),
                 "raw_column": "source_name_ch1 + _geo_title",
                 "target_column": "sample_type",
+                "ontology_id": "",
+                "ontology_label": "",
+                "predicate_id": "",
+                "mapping_justification": "semapv:CompositeMatching",
                 "method": "rule_composite_backfill",
                 "confidence": 0.90,
+                "status": "Recognised",
+                "candidate_for": "",
+                "dtype": "categorical",
+                "sample_values": "",
+                "reason": "Inferred specimen state from source_name_ch1 + sample title",
             })
 
-    # Clean missing tokens on clinical/extra columns, NEVER touching raw IDs or raw_sample_title
     for c in out.columns:
         if c in PROTECTED_ID_COLS:
             continue
@@ -670,8 +1120,17 @@ def harmonize_dataset(
                     "source_file": str(raw_df["source_file"].iloc[0]),
                     "raw_column": "tissue (refined generic sample_type)",
                     "target_column": "sample_type",
+                    "ontology_id": "",
+                    "ontology_label": "",
+                    "predicate_id": "",
+                    "mapping_justification": "semapv:CompositeMatching",
                     "method": "rule_generic_sample_type_refined",
                     "confidence": 0.90,
+                    "status": "Recognised",
+                    "candidate_for": "",
+                    "dtype": "categorical",
+                    "sample_values": "",
+                    "reason": "Replaced generic sample_type placeholder with specific tissue labels",
                 })
 
     if "sex" in out.columns and out["sex"].notna().any():
@@ -709,13 +1168,13 @@ def harmonize_dataset(
                 "details": f"{norm_staged} normal_control rows carry donor tumor stage; filter normal samples before tumor-stage modeling.",
             })
 
-    for surv_col in ("os_months", "dss_months", "pfs_months"):
+    for surv_col in ("os_months", "dss_months", "pfs_months", "dfs_months", "rfs_months"):
         if surv_col in out.columns and out[surv_col].notna().any():
             out[surv_col] = _normalize_survival_time(
                 out[surv_col], target_sources.get(surv_col, [surv_col])[0], surv_col, dataset_id, review_items
             )
 
-    for stat_col in ("os_status", "dss_status", "pfs_status"):
+    for stat_col in ("os_status", "dss_status", "pfs_status", "dfs_status", "rfs_status"):
         if stat_col in out.columns and out[stat_col].notna().any():
             uniq = set(out[stat_col].dropna().astype(str).str.strip().unique())
             if uniq.issubset({"0", "1", "0.0", "1.0"}):
@@ -727,23 +1186,21 @@ def harmonize_dataset(
                     "details": f"{stat_col} uses 0/1 coding without text labels; verify whether 1 = event/dead.",
                 })
 
-    # Clean front-to-back column ordering
     front = [c for c in ("dataset_id", "sample_id", "raw_sample_title", "patient_id", "inferred_patient_id") if c in out.columns]
     core_mid = [c for c in schema if c not in front and c not in ("platform", "source_file")]
+    custom_mid = [c for c in custom_only_names if c in out.columns]
     tail_meta = [c for c in ("platform", "source_file") if c in out.columns]
-    extra_cols = sorted([c for c in out.columns if c not in front + core_mid + tail_meta])
-    out = out[front + core_mid + extra_cols + tail_meta]
+    extra_cols = sorted([c for c in out.columns if c not in front + core_mid + custom_mid + tail_meta])
+    out = out[front + core_mid + custom_mid + extra_cols + tail_meta]
     return out, mapping_log, review_items, model_used
 
 
 def _is_id_like_column(col: str, series: pd.Series) -> bool:
-    """Hard guard: prevents Pass 2 cross-cohort harmonizer from ever touching ID columns."""
     norm = _clean_col_name(col)
     if col in PROTECTED_ID_COLS or ID_NAME_RE.search(norm):
         return True
     non_null = series.dropna().astype(str)
     if len(non_null) >= 10 and (non_null.nunique() / len(non_null)) > 0.85:
-        # Allow numeric measurements (like expression scores), block high-cardinality string IDs
         if pd.to_numeric(non_null, errors="coerce").notna().mean() < 0.80:
             return True
     return False
@@ -753,18 +1210,13 @@ def harmonize_cross_cohort_extras(
     project_results: List[Dict],
     profile: str = "oncology",
     use_llm: bool = True,
+    custom_var_names: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """
-    Pass 2 (Cross-Cohort Non-Core Harmonizer):
-    Inspects non-core, non-ID columns across >= 2 projects in the batch.
-    ONLY unifies headers that represent the exact same biological/clinical variable
-    across >= 2 projects; single-project columns stay 100% untouched.
-    Never modifies cell values. Returns list of newly unified cross-cohort column names.
-    """
     if not use_llm or len(project_results) < 2 or not get_api_key():
         return []
 
-    schema_set = set(PROFILES.get(profile, CORE_SCHEMA)) | PROTECTED_ID_COLS | TECHNICAL_BOILERPLATE_COLS
+    norm_bp = {_clean_col_name(x) for x in TECHNICAL_BOILERPLATE_COLS}
+    schema_set = set(PROFILES.get(profile, CORE_SCHEMA)) | PROTECTED_ID_COLS | set(custom_var_names or [])
     batch_extras: Dict[str, Dict[str, List[str]]] = {}
 
     for res in project_results:
@@ -772,7 +1224,7 @@ def harmonize_cross_cohort_extras(
         df = res["harm_df"]
         p_extras = {}
         for col in df.columns:
-            if col in schema_set or col.strip().lower() in TECHNICAL_BOILERPLATE_COLS or _clean_col_name(col) in TECHNICAL_BOILERPLATE_COLS or _is_id_like_column(col, df[col]):
+            if col in schema_set or _clean_col_name(col) in norm_bp or _is_id_like_column(col, df[col]):
                 continue
             vals = df[col].dropna().astype(str).unique()[:4].tolist()
             if vals:
@@ -789,7 +1241,7 @@ Input format: {{project_id: {{raw_column_name: [example_values]}}}}
 {json.dumps(batch_extras, indent=2)}
 
 Task:
-Identify ONLY columns that represent the EXACT SAME biological/clinical concept across AT LEAST 2 DIFFERENT projects under different column names (for example: "kras.mutation" in Project A and "KRAS_status" in Project B -> canonical_name "kras_mutation"; or "tnm.t" and "pathologic_T" -> "tnm_t").
+Identify ONLY columns that represent the EXACT SAME biological/clinical concept across AT LEAST 2 DIFFERENT projects under different column names (for example: "kras.mutation" in Project A and "KRAS_status" in Project B -> canonical_name "kras_mutation").
 
 Strict rules:
 - NEVER include a column that only appears in 1 project.
@@ -817,7 +1269,7 @@ Return ONLY valid JSON:
     for grp in data.get("groups", []):
         cname = _clean_col_name(grp.get("canonical_name", ""))
         members = grp.get("members", [])
-        if not cname or cname in schema_set or ID_NAME_RE.search(cname):
+        if not cname or cname in schema_set or cname in norm_bp or ID_NAME_RE.search(cname):
             continue
 
         valid_members = []
@@ -830,7 +1282,6 @@ Return ONLY valid JSON:
                     valid_members.append((pid, rcol))
                     seen_pids.add(pid)
 
-        # Enforce >= 2 distinct projects
         if len(valid_members) < 2:
             continue
 
@@ -847,8 +1298,17 @@ Return ONLY valid JSON:
                     "source_file": "cross_cohort_pass2",
                     "raw_column": rcol,
                     "target_column": cname,
+                    "ontology_id": "",
+                    "ontology_label": "",
+                    "predicate_id": "",
+                    "mapping_justification": "semapv:SemanticSimilarityThresholdMatching",
                     "method": f"cross_cohort_llm:{model_used}",
                     "confidence": 0.90,
+                    "status": "Recognised",
+                    "candidate_for": "",
+                    "dtype": _infer_dtype_bucket(res["harm_df"][cname]),
+                    "sample_values": "",
+                    "reason": "Cross-cohort shared non-core variable",
                 })
             applied += 1
 
