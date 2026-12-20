@@ -1,34 +1,43 @@
-# GEOHarmony v1.3
+# GEOHarmony v1.4
 
-Plug-and-play clinical metadata harmonizer, variable coverage reporter, publication enricher, and sample-level FASTQ resolver for **NCBI GEO (`GSE*`)** and **SRA / ENA (`PRJNA*`, `PRJEB*`, `SRP*`, `ERP*`, `SRR*`)**.
+Plug-and-play clinical metadata harmonizer, researcher-defined custom variable discovery engine, OpenAlex publication enricher, and offline HTML study dashboard for **NCBI GEO (`GSE*`)**, **SRA / ENA (`PRJNA*`, `SRP*`, `SRR*`)**, and **cBioPortal (`coadread_dfci_2016`, `cbio:<study_id>`)**.
 
 ## Key Features
-- **Compact Per-Project Workbooks + Master Comparison Index:** Outputs a standalone, zero-empty-column Excel workbook and CSV set per project (`projects/<ID>/<ID>.xlsx`), plus `MASTER_Overview.xlsx` (`Project_Summary`, `Coverage_Report`, `All_Review_Queue`) so researchers can inspect variable coverage before selecting datasets.
-- **Untouched Raw IDs & Non-Core Variables:** Preserves `sample_id` and `raw_sample_title` verbatim for downstream joins with count matrices/MAF/FASTQ files, stores regex-extracted patient stems additively in `inferred_patient_id`, and keeps project-specific extra variables with their exact raw headers and values.
-- **Pass 2 Cross-Cohort Alignment:** When running multiple projects, automatically aligns shared non-core, non-ID clinical columns appearing across 2 or more studies while leaving single-project columns and all ID columns untouched.
-- **Zero-Waste FTP Triage & scRNA-seq Collapsing:** Uses 64 KB HTTP `Range` peeks + an LLM file-triage gate to skip expression matrices, unpacks `.gz`/`.zip`/`.tar`/`.xlsx` supplements, collapses multi-row single-cell tables to sample-constant clinical attributes, and preserves unjoined supplements in an `Unjoined_Supplements` sheet.
-- **ENA FASTQ & OpenAlex/ROR Enrichment:** Resolves direct `fastq_ftp`/`submitted_ftp` URLs, `library_strategy`, `library_layout`, and `read_count` via ENA, and attaches original publication year, DOI, and country/institution metadata via NCBI Entrez `elink` + OpenAlex.
+- **Cross-Repository Harmonization:** Mix GEO, SRA/ENA, and cBioPortal studies in one call to produce per-project Excel workbooks (`Study_Info`, `Clinical_Harmonized`, `Sample_Data_Links`, `Mapping_Log`, `Column_Stats`, `Review_Queue`, plus `Unjoined_Supplements` / `Longitudinal_Events`), `MASTER_Overview.xlsx`, `MASTER_Report.html`, and `run_summary.json`.
+- **Versioned Semantic Variable Registry & SSSOM Provenance:** Bundles curated NCBI BioSample + NCIt/CDISC synonyms, dtype guards, and anti-patterns (`geoharmony/registry.json`), logs SSSOM fields (`ontology_id`, `predicate_id`, `mapping_justification`), and keeps all five survival endpoints (`os_*`, `dss_*`, `pfs_*`, `dfs_*`, `rfs_*`) strictly separate.
+- **Researcher-Defined Custom Variables & Discovery (`--vars`):** Pass comma-separated variable names or TXT/CSV/JSON dictionaries to get deterministic-first + Pydantic-validated 4-state LLM resolution and a clean 3-status **Variable Discovery Dictionary** (`Recognised` / `Possible match` / `Unresolved`).
+- **Zero-Token Study Dashboard & Column Stats (`--stats`):** Generates a self-contained cBioPortal-style HTML report (`MASTER_Report.html`) with study metadata cards, expandable assay labels, clear FASTQ availability (`N/A (cBioPortal)` / `N/A (Microarray)` / `Restricted`), interactive Variable Discovery filters, numeric IQR/range bars, and categorical distributions.
+- **Zero-Code Colab Launcher:** Open `notebooks/GEOHarmony_Colab_Launcher.ipynb` to enter accessions and variables in form fields and inspect the dashboard inline.
 
 ## Installation
 ```bash
-pip install -e .
-export GEMINI_API_KEY="your_api_key"
+pip install git+https://github.com/rushibio/GEOHarmony.git
+export GEMINI_API_KEY="your_api_key"  # optional; deterministic Tier-1 works offline without an API key
 ```
 
-## Quickstart
+## CLI Quickstart
 ```bash
-# Mix GEO and SRA/BioProject accessions in one command
-geoharmony GSE39582 GSE50760 PRJNA218851 GSE200997 --out geoharmony_out
+# Mix GEO, SRA/ENA, and cBioPortal + custom variables + terminal column stats
+geoharmony GSE39582 SRP613026 coadread_tcga_pan_can_atlas_2018 --vars "blood_group, MSI, survival, age, kras_mutation, cms_subtype" --stats --out geoharmony_out
 
-# Disease-agnostic / non-cancer profile
-geoharmony GSE123456 --profile general --out geoharmony_out
+# Load accessions from a TXT or CSV file
+geoharmony --file cohorts.csv --vars custom_vars.json --out geoharmony_out
 
-# Load accessions from a text file (one per line)
-geoharmony --file cohorts.txt --out geoharmony_out
-
-# Deterministic rules only (--no-llm) or also export a stacked CSV (--merge)
-geoharmony GSE39582 GSE14333 --no-llm --merge
+# Deterministic offline mode (no API key)
+geoharmony GSE39582 --profile oncology --no-llm --out geoharmony_out
 ```
 
-## Paper Supplements (Layout D)
-Drop any manually downloaded paper clinical table into `local_supplements/<PROJECT_ID>/` before running. GEOHarmony unpacks and joins it automatically.
+## Python API
+```python
+import geoharmony
+
+res = geoharmony.run(
+    "GSE39582, SRP613026, coadread_tcga_pan_can_atlas_2018",
+    custom_vars="blood_group, MSI, survival, age, kras_mutation, cms_subtype",
+    out_dir="geoharmony_out",
+)
+print(res.summary)
+print(res.discovery)
+print(res.stats("GSE39582"))
+res.show_report()  # renders MASTER_Report.html inline in Colab/Jupyter
+```

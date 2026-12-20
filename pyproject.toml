@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geoharmony"
-version = "1.3.0"
-description = "Plug-and-play clinical metadata harmonizer, coverage reporter, OpenAlex enricher, and FASTQ resolver for NCBI GEO and SRA/ENA."
+version = "1.4.0"
+description = "Plug-and-play clinical metadata harmonizer, custom variable extractor, OpenAlex enricher, and resource link resolver for GEO, SRA/ENA, and cBioPortal."
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = [
     "GEOparse>=2.0.3",
+    "six>=1.16.0",
     "pandas>=2.0.0",
     "pyarrow>=14.0.0",
     "openpyxl>=3.1.0",
@@ -21,3 +22,11 @@ dependencies = [
 
 [project.scripts]
 geoharmony = "geoharmony.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["geoharmony*"]
+exclude = ["tests*", "geoharmony_raw*", "geoharmony_out*", "geoharmony_cache*", "local_supplements*"]
+
+[tool.setuptools.package-data]
+geoharmony = ["registry.json"]

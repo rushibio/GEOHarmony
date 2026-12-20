@@ -38,7 +38,7 @@ ONCOLOGY_EXTRAS = [
     "dss_months",
     "dss_status",
     "pfs_months",
-    "pfs_status",
+    "pfs_status", "dfs_months", "dfs_status", "rfs_months", "rfs_status",
 ]
 
 CORE_SCHEMA = (
@@ -57,7 +57,7 @@ REAL_CLINICAL_FIELDS = {
     "age", "sex", "histology", "stage", "grade", "msi_status", "tmb_value",
     "pd_l1_status", "hrd_status", "mrd_status", "ctdna_status", "treatment",
     "treatment_response", "outcome", "os_months", "os_status",
-    "dss_months", "dss_status", "pfs_months", "pfs_status",
+    "dss_months", "dss_status", "pfs_months", "pfs_status", "dfs_months", "dfs_status", "rfs_months", "rfs_status",
 }
 
 MISSING_TOKENS = {
@@ -77,6 +77,13 @@ NEVER_CACHE_HEADERS = {
 MULTI_VALUE_TARGETS = {"treatment", "treatment_response", "histology", "tissue"}
 
 HEADER_RULES = [
+    (r"^(?:pfs|progression_free(?:_survival)?)_?(?:time|month|mo|day|year|yr|delay)s?$", "pfs_months"),
+    (r"^(?:pfs|progression_free(?:_survival)?)_?(?:status|event|cens(?:or)?)$", "pfs_status"),
+    (r"^(?:dfs|disease_free(?:_survival)?)_?(?:time|month|mo|day|year|yr|delay)s?$", "dfs_months"),
+    (r"^(?:dfs|disease_free(?:_survival)?)_?(?:status|event|cens(?:or)?)$", "dfs_status"),
+    (r"^(?:rfs|relapse_free(?:_survival)?|recurrence_free(?:_survival)?)_?(?:time|month|mo|day|year|yr|delay)s?$", "rfs_months"),
+    (r"^(?:rfs|relapse_free(?:_survival)?|recurrence_free(?:_survival)?)_?(?:status|event|cens(?:or)?)$", "rfs_status"),
+
     (r"^(patient|subject|case|donor|individual)_(id|code|no|num|name|number)?$", "patient_id"),
     (r"^(disease|disease_state|diagnosis|cancer_type|tumor_type)$", "disease"),
     (r"^(tissue|organ|anatomical_site|biopsy_site|tumor_location|location|site|organism_part)$", "tissue"),
@@ -98,8 +105,6 @@ HEADER_RULES = [
     (r"^(os|overall_survival|overall)_(status|event|censor|cens)(\w*)?$|^(vital_status)$", "os_status"),
     (r"^(dss|css|disease_specific_survival|cancer_specific_survival)_(time|delay|months|days|years|duration|follow_up_time)(_(months|days|years))?$", "dss_months"),
     (r"^(dss|css|disease_specific_survival|cancer_specific_survival)_(status|event|censor|cens)(\w*)?$", "dss_status"),
-    (r"^(pfs|dfs|rfs|progression_free_survival|disease_free_survival|relapse_free_survival)_(time|delay|months|days|years|duration|follow_up_time)(_(months|days|years))?$", "pfs_months"),
-    (r"^(pfs|dfs|rfs|progression_free_survival|disease_free_survival|relapse_free_survival)_(status|event|censor|cens)(\w*)?$", "pfs_status"),
 ]
 
 SEX_MAP = {
@@ -134,5 +139,5 @@ TECHNICAL_BOILERPLATE_COLS = {
     "insdc center name", "insdc first public", "insdc last update", "insdc status",
     "submitter handle", "biospecimen repository", "biospecimen repository sample id",
     "submitted sample id", "gap_accession", "gap_consent_code", "gap_consent_short_name",
-    "gap_sample_id", "gap_subject_id", "study name", "study design",
+    "gap_sample_id", "gap_subject_id", "study name", "study design", "sample_count",
 }

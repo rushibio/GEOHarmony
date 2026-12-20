@@ -1,0 +1,22 @@
+name: GEOHarmony CI
+
+on:
+  push:
+    branches: [main, "v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install package from pyproject.toml
+        run: pip install -e .
+      - name: Compile check
+        run: python -m compileall -q geoharmony tests
+      - name: Run offline smoke tests
+        run: python tests/smoke_test.py
