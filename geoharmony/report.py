@@ -1,7 +1,6 @@
 import json
 import os
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -94,10 +93,6 @@ def format_fastq_availability(
     resolve_fastq: bool = True,
     access_status: str = "UNRESOLVED",
 ) -> str:
-    """
-    Distinguishes N/A non-sequencing sources (cBioPortal, GEO microarrays) from
-    restricted dbGaP datasets and sequencing datasets with resolved/missing FASTQs.
-    """
     total = len(harm_df)
     src = str(source_type or "").strip()
     if src == "cBioPortal":
@@ -130,11 +125,6 @@ def format_fastq_availability(
 
 
 def summarize_assay_label(raw_assay: str, max_items: int = 2) -> Tuple[str, str]:
-    """
-    Turns verbose assay lists into (compact_summary, full_clean_label).
-    Example: 'COPY_NUMBER_ALTERATION; MRNA_EXPRESSION; MUTATION_EXTENDED; PROTEIN_LEVEL'
-          -> ('CNA, mRNA (+2 more)', 'CNA; mRNA; Mutation; Protein')
-    """
     if not raw_assay:
         return "N/A", "N/A"
     parts = [p.strip() for p in re.split(r"[;,]+", str(raw_assay)) if p.strip()]
@@ -297,8 +287,8 @@ def build_variable_discovery_table(
                 st = str(entry.get("status", "") or "")
                 cand = str(entry.get("candidate_for", "") or "")
                 raw_c = str(entry.get("raw_column", "") or "")
-
                 is_coll = "collision_preserved" in str(entry.get("method", "") or "").lower()
+
                 if tgt in match_targets and st == "Recognised" and not is_coll:
                     rows.append({
                         "requested_variable": req_var,
@@ -352,29 +342,30 @@ def export_single_project(
     unjoined_tables: Optional[List[Tuple[str, pd.DataFrame]]] = None,
     event_tables: Optional[List[Tuple[str, pd.DataFrame]]] = None,
     study_info: Optional[Dict] = None,
+    discovery_df: Optional[pd.DataFrame] = None,
+    export_csv: bool = False,
 ) -> Path:
-    proj_dir = Path(out_dir) / "projects" / project_id
-    proj_dir.mkdir(parents=True, exist_ok=True)
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
 
     always_keep = {"dataset_id", "sample_id", "raw_sample_title", "platform", "source_file"}
     keep_cols = [c for c in harm_df.columns if c in always_keep or harm_df[c].notna().any()]
     compact_df = harm_df[keep_cols]
 
     map_df = pd.DataFrame(map_log) if map_log else pd.DataFrame(
-        columns=["dataset_id", "source_file", "raw_column", "target_column", "ontology_id", "predicate_id", "mapping_justification", "method", "confidence", "status", "reason"]
+        columns=[
+            "dataset_id", "source_file", "raw_column", "target_column",
+            "ontology_id", "ontology_label", "predicate_id", "mapping_justification",
+            "method", "confidence", "status", "reason",
+        ]
     )
     rev_df = pd.DataFrame(reviews) if reviews else pd.DataFrame(
         columns=["dataset_id", "source_file", "issue_type", "raw_column", "details"]
     )
     stats_df, _ = compute_project_column_stats(compact_df, project_id)
 
-    _atomic_write_csv(compact_df, proj_dir / f"{project_id}_clinical.csv")
-    _atomic_write_csv(links_df, proj_dir / f"{project_id}_links.csv")
-    _atomic_write_csv(map_df, proj_dir / f"{project_id}_mapping_log.csv")
-    _atomic_write_csv(rev_df, proj_dir / f"{project_id}_review_queue.csv")
-
-    xlsx_path = proj_dir / f"{project_id}.xlsx"
-    tmp_xlsx = proj_dir / f".{project_id}.tmp.xlsx"
+    xlsx_path = out_path / f"{project_id}.xlsx"
+    tmp_xlsx = out_path / f".{project_id}.tmp.xlsx"
     with pd.ExcelWriter(tmp_xlsx, engine="openpyxl") as writer:
         if study_info:
             acc_status = _summarize_resource_status(links_df, resolve_fastq=study_info.get("_resolve_fastq", True))
@@ -399,36 +390,44 @@ def export_single_project(
             pd.DataFrame([si_row]).to_excel(writer, sheet_name="Study_Info", index=False)
         compact_df.to_excel(writer, sheet_name="Clinical_Harmonized", index=False)
         links_df.to_excel(writer, sheet_name="Sample_Data_Links", index=False)
-        map_df.to_excel(writer, sheet_name="Mapping_Log", index=False)
+        if discovery_df is not None and not discovery_df.empty:
+            discovery_df.to_excel(writer, sheet_name="Variable_Discovery", index=False)
         stats_df.to_excel(writer, sheet_name="Column_Stats", index=False)
+        map_df.to_excel(writer, sheet_name="Mapping_Log", index=False)
         rev_df.to_excel(writer, sheet_name="Review_Queue", index=False)
         if unjoined_tables:
-            for idx, (src_name, udf) in enumerate(unjoined_tables, start=1):
+            for idx, (_, udf) in enumerate(unjoined_tables, start=1):
                 sheet = "Unjoined_Supplements" if idx == 1 else f"Unjoined_Supp_{idx}"
                 udf.to_excel(writer, sheet_name=sheet[:31], index=False)
-                _atomic_write_csv(udf, proj_dir / f"{project_id}_unjoined_supp_{idx}.csv")
         if event_tables:
-            for idx, (src_name, edf) in enumerate(event_tables, start=1):
+            for idx, (_, edf) in enumerate(event_tables, start=1):
                 sheet = "Longitudinal_Events" if idx == 1 else f"Events_{idx}"
                 edf.to_excel(writer, sheet_name=sheet[:31], index=False)
-                _atomic_write_csv(edf, proj_dir / f"{project_id}_events_{idx}.csv")
     os.replace(tmp_xlsx, xlsx_path)
+
+    if export_csv:
+        csv_dir = out_path / f"{project_id}_csv"
+        csv_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_csv(compact_df, csv_dir / f"{project_id}_clinical.csv")
+        _atomic_write_csv(links_df, csv_dir / f"{project_id}_links.csv")
+        _atomic_write_csv(map_df, csv_dir / f"{project_id}_mapping_log.csv")
+        _atomic_write_csv(rev_df, csv_dir / f"{project_id}_review_queue.csv")
+        _atomic_write_csv(stats_df, csv_dir / f"{project_id}_column_stats.csv")
 
     return xlsx_path
 
 
-def build_master_reports(
+def build_comparison_report(
     project_results: List[Dict],
     all_reviews: List[Dict],
     out_dir: str = "geoharmony_out",
-    write_merged: bool = False,
     profile: str = "oncology",
     cross_cohort_cols: Optional[List[str]] = None,
     custom_var_names: Optional[Sequence[str]] = None,
     runtime_seconds: Optional[float] = None,
-    failed_accessions: Optional[List[str]] = None,
     run_timing: Optional[Dict] = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Path]:
+    discovery_df: Optional[pd.DataFrame] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, Path]:
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
@@ -533,6 +532,7 @@ def build_master_reports(
             "unjoined_supp_cols": info.get("unjoined_supp_cols", ""),
             "event_tables_count": len(res.get("event_tables") or []),
             "review_flags": len(res["reviews"]),
+            "workbook_file": f"{pid}.xlsx",
             "project_workbook": str(res["xlsx_path"]),
         })
 
@@ -541,26 +541,9 @@ def build_master_reports(
     review_df = pd.DataFrame(all_reviews) if all_reviews else pd.DataFrame(
         columns=["dataset_id", "source_file", "issue_type", "raw_column", "details"]
     )
-    discovery_df = build_variable_discovery_table(project_results, custom_list)
+    if discovery_df is None:
+        discovery_df = build_variable_discovery_table(project_results, custom_list)
     stats_df, stats_by_project = compute_batch_column_stats(project_results, priority_cols=all_report_vars)
-
-    _atomic_write_csv(coverage_df, out_path / "MASTER_Coverage_Report.csv")
-    _atomic_write_csv(summary_df, out_path / "MASTER_Project_Summary.csv")
-    _atomic_write_csv(stats_df, out_path / "MASTER_Column_Stats.csv")
-    _atomic_write_csv(review_df, out_path / "MASTER_Review_Queue.csv")
-    if custom_list:
-        _atomic_write_csv(discovery_df, out_path / "MASTER_Variable_Discovery.csv")
-
-    master_xlsx = out_path / "MASTER_Overview.xlsx"
-    tmp_master = out_path / ".MASTER_Overview.tmp.xlsx"
-    with pd.ExcelWriter(tmp_master, engine="openpyxl") as writer:
-        summary_df.to_excel(writer, sheet_name="Project_Summary", index=False)
-        coverage_df.to_excel(writer, sheet_name="Coverage_Report", index=False)
-        if custom_list:
-            discovery_df.to_excel(writer, sheet_name="Variable_Discovery", index=False)
-        stats_df.to_excel(writer, sheet_name="Column_Stats", index=False)
-        review_df.to_excel(writer, sheet_name="All_Review_Queue", index=False)
-    os.replace(tmp_master, master_xlsx)
 
     timing_meta = dict(run_timing or {})
     if runtime_seconds is not None and "total_seconds" not in timing_meta:
@@ -573,48 +556,10 @@ def build_master_reports(
         review_df=review_df,
         project_results=project_results,
         stats_by_project=stats_by_project,
-        out_path=out_path / "MASTER_Report.html",
+        out_path=out_path / "GEOHarmony_Report.html",
         custom_vars_requested=custom_list,
         runtime_seconds=runtime_seconds,
         run_timing=timing_meta,
     )
 
-    if write_merged and project_results:
-        records = [rec for r in project_results for rec in r["harm_df"].to_dict("records")]
-        merged_df = pd.DataFrame(records)
-        front = [c for c in ("dataset_id", "sample_id", "raw_sample_title", "patient_id", "inferred_patient_id") if c in merged_df.columns]
-        core_mid = [c for c in schema if c in merged_df.columns and c not in front and c not in ("platform", "source_file")]
-        custom_mid = [c for c in custom_only if c in merged_df.columns]
-        tail = [c for c in ("platform", "source_file") if c in merged_df.columns]
-        extras = sorted([c for c in merged_df.columns if c not in front + core_mid + custom_mid + tail])
-        merged_df = merged_df[front + core_mid + custom_mid + extras + tail]
-        _atomic_write_csv(merged_df, out_path / "MERGED_harmonized_clinical.csv")
-
-    run_summary = {
-        "geoharmony_version": "1.4.0",
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "profile": profile,
-        "custom_vars_requested": custom_list,
-        "succeeded_count": len(project_results),
-        "failed_or_skipped": list(failed_accessions or []),
-        "run_timing": timing_meta,
-        "master_workbook": str(master_xlsx),
-        "html_dashboard": str(report_html_path),
-        "projects": [
-            {
-                "project_id": r["project_id"],
-                "source_type": r["source_type"],
-                "samples": r["samples"],
-                "resolved_patients": r["resolved_patients"],
-                "data_access_status": r["data_access_status"],
-                "fastq_resolved": r["fastq_resolved"],
-                "clinical_vars_count": r["clinical_vars_count"],
-                "custom_vars_count": r["custom_vars_count"],
-                "review_flags": r["review_flags"],
-            }
-            for r in summary_rows
-        ],
-    }
-    _atomic_write_text(out_path / "run_summary.json", json.dumps(run_summary, indent=2))
-
-    return summary_df, coverage_df, review_df, master_xlsx
+    return summary_df, coverage_df, discovery_df, stats_df, review_df, report_html_path

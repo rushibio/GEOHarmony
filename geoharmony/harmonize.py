@@ -32,6 +32,7 @@ from .registry import (
 )
 
 _DISCOVERED_MODELS: List[str] = []
+_DEGRADED_MODELS: List[str] = []
 
 PROTECTED_ID_COLS = {
     "dataset_id", "sample_id", "raw_sample_title", "patient_id",
@@ -212,7 +213,9 @@ def _call_gemini_json(
     from google.genai import types
 
     client = genai.Client(api_key=api_key)
-    models_to_try = resolve_gemini_models(client)[:3]
+    all_models = resolve_gemini_models(client)
+    ordered = [m for m in all_models if m not in _DEGRADED_MODELS] + [m for m in all_models if m in _DEGRADED_MODELS]
+    models_to_try = ordered[:3]
     last_err = None
 
     for model_name in models_to_try:
@@ -238,11 +241,15 @@ def _call_gemini_json(
                 if use_schema and ("schema" in err_low or "400" in err_low or "invalid_argument" in err_low):
                     use_schema = False
                     continue
-                if any(tok in err_low for tok in ("503", "429", "unavailable", "resource_exhausted", "overloaded")):
-                    wait_s = attempt + 1
-                    print(f"  [Tier 2 {model_name} busy (attempt {attempt + 1}/2); retrying in {wait_s}s...]")
-                    time.sleep(wait_s)
-                    continue
+                if any(tok in err_low for tok in ("503", "429", "unavailable", "resource_exhausted", "overloaded", "timeout")):
+                    if attempt == 0:
+                        print(f"  [Tier 2 {model_name} busy; quick retry in 1s...]")
+                        time.sleep(1)
+                        continue
+                    if model_name not in _DEGRADED_MODELS:
+                        _DEGRADED_MODELS.append(model_name)
+                        print(f"  [Tier 2 {model_name} congested; switching to next healthy model for rest of run]")
+                    break
                 break
     return None, "", last_err
 

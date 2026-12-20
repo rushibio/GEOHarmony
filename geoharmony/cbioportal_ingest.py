@@ -1,4 +1,5 @@
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Tuple
 
 import pandas as pd
@@ -16,7 +17,6 @@ def _clean_cbio_val(val):
     if not s or CBIOPORTAL_BRACKET_NA.match(s):
         return pd.NA
     return s
-
 
 
 def _resolve_cancer_type_name(cancer_type_id: str) -> str:
@@ -57,15 +57,28 @@ def _pivot_clinical_records(records: List[Dict], id_field: str) -> pd.DataFrame:
     return piv
 
 
+def _get_json(url: str, params: Dict, timeout: int, required: bool = False):
+    try:
+        r = HTTP_SESSION.get(url, params=params, timeout=timeout)
+        if required:
+            r.raise_for_status()
+        elif r.status_code != 200:
+            return []
+        return r.json() or []
+    except Exception:
+        if required:
+            raise
+        return []
+
+
 def fetch_cbioportal_study(study_id: str) -> Tuple[pd.DataFrame, pd.DataFrame, Dict]:
     """
     Retrieves study metadata, sample/patient map, SAMPLE + PATIENT clinical tables,
-    and molecular profile inventory directly from the public cBioPortal REST API.
+    authoritative clinical attribute definitions, and molecular profiles concurrently.
     """
     sid = re.sub(r"^(?:cbio|cbioportal):", "", study_id.strip(), flags=re.IGNORECASE).lower()
 
-    # 1. Study metadata
-    r_study = HTTP_SESSION.get(f"{CBIOPORTAL_API}/studies/{sid}", timeout=30)
+    r_study = HTTP_SESSION.get(f"{CBIOPORTAL_API}/studies/{sid}", timeout=25)
     if r_study.status_code == 404:
         raise ValueError(f"cBioPortal study '{sid}' not found at {CBIOPORTAL_API}/studies/{sid}.")
     r_study.raise_for_status()
@@ -73,74 +86,43 @@ def fetch_cbioportal_study(study_id: str) -> Tuple[pd.DataFrame, pd.DataFrame, D
 
     raw_pmid = str(smeta.get("pmid") or "").strip()
     pmid_clean = "; ".join(p.strip() for p in re.split(r"[,;\s]+", raw_pmid) if p.strip().isdigit())
+    cancer_type_id = str(smeta.get("cancerTypeId") or "").strip()
 
-    # 2. Sample-to-Patient map (authoritative grain table)
-    r_samp = HTTP_SESSION.get(
-        f"{CBIOPORTAL_API}/studies/{sid}/samples",
-        params={"projection": "SUMMARY", "pageSize": "10000000"},
-        timeout=45,
-    )
-    r_samp.raise_for_status()
-    samples = r_samp.json()
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_samp = pool.submit(_get_json, f"{CBIOPORTAL_API}/studies/{sid}/samples", {"projection": "SUMMARY", "pageSize": "10000000"}, 45, True)
+        f_mp = pool.submit(_get_json, f"{CBIOPORTAL_API}/studies/{sid}/molecular-profiles", {"projection": "SUMMARY"}, 25, False)
+        f_ca = pool.submit(_get_json, f"{CBIOPORTAL_API}/studies/{sid}/clinical-attributes", {"projection": "SUMMARY"}, 20, False)
+        f_sc = pool.submit(_get_json, f"{CBIOPORTAL_API}/studies/{sid}/clinical-data", {"clinicalDataType": "SAMPLE", "projection": "SUMMARY", "pageSize": "10000000"}, 60, True)
+        f_pc = pool.submit(_get_json, f"{CBIOPORTAL_API}/studies/{sid}/clinical-data", {"clinicalDataType": "PATIENT", "projection": "SUMMARY", "pageSize": "10000000"}, 60, True)
+        f_ct = pool.submit(_resolve_cancer_type_name, cancer_type_id)
+
+        samples = f_samp.result()
+        mol_profiles = f_mp.result()
+        clin_attrs = f_ca.result()
+        sample_clin_raw = f_sc.result()
+        patient_clin_raw = f_pc.result()
+        disease_name = f_ct.result()
+
     if not samples:
         raise ValueError(f"No samples returned by cBioPortal API for study '{sid}'.")
 
-    # 3. Molecular profiles (assays available for download)
-    mol_profiles: List[Dict] = []
-    try:
-        r_mp = HTTP_SESSION.get(
-            f"{CBIOPORTAL_API}/studies/{sid}/molecular-profiles",
-            params={"projection": "SUMMARY"},
-            timeout=30,
-        )
-        if r_mp.status_code == 200:
-            mol_profiles = r_mp.json() or []
-    except Exception:
-        pass
+    col_definitions: Dict[str, Dict[str, str]] = {}
+    for ca in clin_attrs:
+        aid = str(ca.get("clinicalAttributeId") or "").strip()
+        if aid:
+            col_definitions[aid] = {
+                "display_name": str(ca.get("displayName") or "").strip(),
+                "description": str(ca.get("description") or "").strip(),
+                "datatype": str(ca.get("datatype") or "").strip(),
+            }
 
     alt_types = sorted({str(m.get("molecularAlterationType", "")).strip() for m in mol_profiles if m.get("molecularAlterationType")})
     profile_ids = [str(m.get("molecularProfileId", "")).strip() for m in mol_profiles if m.get("molecularProfileId")]
     assay_summary = "; ".join(alt_types) if alt_types else "cBioPortal"
 
+    sample_clin_df = _pivot_clinical_records(sample_clin_raw, "sampleId")
+    patient_clin_df = _pivot_clinical_records(patient_clin_raw, "patientId")
 
-    # 3b. Authoritative clinical attribute definitions (displayName + description)
-    col_definitions: Dict[str, Dict[str, str]] = {}
-    try:
-        r_ca = HTTP_SESSION.get(
-            f"{CBIOPORTAL_API}/studies/{sid}/clinical-attributes",
-            params={"projection": "SUMMARY"},
-            timeout=20,
-        )
-        if r_ca.status_code == 200:
-            for ca in (r_ca.json() or []):
-                aid = str(ca.get("clinicalAttributeId") or "").strip()
-                if aid:
-                    col_definitions[aid] = {
-                        "display_name": str(ca.get("displayName") or "").strip(),
-                        "description": str(ca.get("description") or "").strip(),
-                        "datatype": str(ca.get("datatype") or "").strip(),
-                    }
-    except Exception:
-        pass
-
-    # 4. SAMPLE-level and PATIENT-level clinical data (natively separated by grain!)
-    r_sc = HTTP_SESSION.get(
-        f"{CBIOPORTAL_API}/studies/{sid}/clinical-data",
-        params={"clinicalDataType": "SAMPLE", "projection": "SUMMARY", "pageSize": "10000000"},
-        timeout=60,
-    )
-    r_sc.raise_for_status()
-    sample_clin_df = _pivot_clinical_records(r_sc.json() or [], "sampleId")
-
-    r_pc = HTTP_SESSION.get(
-        f"{CBIOPORTAL_API}/studies/{sid}/clinical-data",
-        params={"clinicalDataType": "PATIENT", "projection": "SUMMARY", "pageSize": "10000000"},
-        timeout=60,
-    )
-    r_pc.raise_for_status()
-    patient_clin_df = _pivot_clinical_records(r_pc.json() or [], "patientId")
-
-    # 5. Build grain-safe sample table and join SAMPLE (1:1) + PATIENT (many:1) clinical data
     base = pd.DataFrame([
         {
             "dataset_id": sid,
@@ -155,9 +137,8 @@ def fetch_cbioportal_study(study_id: str) -> Tuple[pd.DataFrame, pd.DataFrame, D
     ]).drop_duplicates(subset=["sample_id"], keep="first")
 
     initial_n = len(base)
-
-    # Drop any clinical attribute literally named sample_id/patient_id to protect authoritative keys
     protected_lower = {"dataset_id", "sample_id", "patient_id", "platform", "source_file"}
+
     if not sample_clin_df.empty and sample_clin_df.shape[1] > 1:
         drop_s = [c for c in sample_clin_df.columns if c != "sampleId" and c.lower() in protected_lower]
         sample_clin_df = sample_clin_df.drop(columns=drop_s)
@@ -206,7 +187,7 @@ def fetch_cbioportal_study(study_id: str) -> Tuple[pd.DataFrame, pd.DataFrame, D
         "bioproject_id": "",
         "title": str(smeta.get("name") or sid),
         "summary": str(smeta.get("description") or smeta.get("citation") or "")[:1200],
-        "study_disease": _resolve_cancer_type_name(str(smeta.get("cancerTypeId") or "").strip()),
+        "study_disease": disease_name,
         "pubmed_id": pmid_clean,
         "supplementary_files": [tarball_url],
         "cbioportal_study_url": study_url,
