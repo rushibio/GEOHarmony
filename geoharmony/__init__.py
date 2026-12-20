@@ -1,14 +1,15 @@
-"""GEOHarmony: Clinical metadata harmonizer for NCBI GEO, SRA/ENA, and cBioPortal."""
+"""GEOHarmony: Dataset-wise clinical metadata harmonizer for NCBI GEO, SRA/ENA, and cBioPortal."""
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, Optional, Sequence, Union
 
 import pandas as pd
 
 from .cli import classify_accession, load_accessions_from_file, run_pipeline
 from .custom_vars import CustomVarSpec, load_custom_vars
+from .ui import launch, render_notebook_download_bar, start_web_ui
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 
 @dataclass
@@ -19,22 +20,22 @@ class HarmonyRunResult:
     discovery: pd.DataFrame
     column_stats: pd.DataFrame
     projects: Dict[str, Dict[str, Any]]
-    master_xlsx: Path
+    workbooks: Dict[str, Path]
     report_html: Path
-    run_summary_json: Path
 
     def stats(self, project_id: Optional[str] = None) -> pd.DataFrame:
-        """Returns deterministic key column statistics (all projects or one specific project)."""
         if self.column_stats.empty or not project_id:
             return self.column_stats
         return self.column_stats[self.column_stats["project_id"].str.lower() == project_id.strip().lower()].reset_index(drop=True)
 
     def show_report(self):
-        """Renders the static cBioPortal-style HTML Study Dashboard inline inside Jupyter/Colab."""
+        """Renders the HTML Comparison Dashboard inline with working per-dataset .xlsx downloads."""
         from IPython.display import HTML, display
-        html_str = self.report_html.read_text(encoding="utf-8")
-        display(HTML(html_str))
-        return self.report_html
+        html_txt = self.report_html.read_text(encoding="utf-8")
+        if '"__EMBEDDED_OK__": true' not in html_txt:
+            render_notebook_download_bar(self.workbooks, self.report_html)
+        display(HTML(html_txt))
+        return None
 
 
 def run(
@@ -49,12 +50,12 @@ def run(
     use_llm: bool = True,
     enrich_openalex: bool = True,
     align_cross_cohort: bool = True,
-    write_merged: bool = False,
+    export_csv: bool = False,
     force_refresh: bool = False,
 ) -> HarmonyRunResult:
     """
-    Public Python API for notebooks and pipelines.
-    `accessions` accepts a single ID, a list of IDs, or a path to a TXT/CSV file.
+    Runs GEOHarmony and writes strictly dataset-wise multi-sheet Excel workbooks (`<ID>.xlsx`)
+    plus `GEOHarmony_Report.html` (no master/merged Excel files).
     """
     if isinstance(accessions, (str, Path)):
         p = Path(accessions)
@@ -65,7 +66,7 @@ def run(
     else:
         id_list = [str(x).strip() for x in accessions if str(x).strip()]
 
-    summary_df, coverage_df, review_df, results, master_xlsx = run_pipeline(
+    summary_df, coverage_df, discovery_df, stats_df, review_df, results, report_html = run_pipeline(
         id_list,
         out_dir=out_dir,
         raw_dir=raw_dir,
@@ -73,25 +74,21 @@ def run(
         resolve_fastq=resolve_fastq,
         use_llm=use_llm,
         force_refresh=force_refresh,
-        write_merged=write_merged,
+        export_csv=export_csv,
         profile=profile,
         enrich_openalex=enrich_openalex,
         align_cross_cohort=align_cross_cohort,
         custom_vars=custom_vars,
     )
-    out_p = Path(out_dir)
-    disc_csv = out_p / "MASTER_Variable_Discovery.csv"
-    stats_csv = out_p / "MASTER_Column_Stats.csv"
     return HarmonyRunResult(
         summary=summary_df,
         coverage=coverage_df,
         reviews=review_df,
-        discovery=pd.read_csv(disc_csv) if disc_csv.exists() else pd.DataFrame(),
-        column_stats=pd.read_csv(stats_csv) if stats_csv.exists() else pd.DataFrame(),
+        discovery=discovery_df,
+        column_stats=stats_df,
         projects={r["project_id"]: r for r in results},
-        master_xlsx=master_xlsx,
-        report_html=out_p / "MASTER_Report.html",
-        run_summary_json=out_p / "run_summary.json",
+        workbooks={r["project_id"]: Path(r["xlsx_path"]) for r in results},
+        report_html=report_html,
     )
 
 
@@ -100,6 +97,8 @@ __all__ = [
     "HarmonyRunResult",
     "CustomVarSpec",
     "run",
+    "launch",
+    "start_web_ui",
     "run_pipeline",
     "load_custom_vars",
     "load_accessions_from_file",

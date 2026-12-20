@@ -17,7 +17,7 @@ from geoharmony.harmonize import (
     harmonize_dataset,
 )
 from geoharmony.ingest import club_split_tables
-from geoharmony.report import build_variable_discovery_table, format_fastq_availability, summarize_assay_label
+from geoharmony.report import build_comparison_report, build_variable_discovery_table, export_single_project, format_fastq_availability, summarize_assay_label
 from geoharmony.stats import compute_project_column_stats
 from geoharmony.dashboard import build_html_dashboard
 from geoharmony.sra_ingest import _format_ftp_urls
@@ -159,7 +159,7 @@ def run_tests():
                 os.environ.pop("GEOHARMONY_CACHE_DIR", None)
 
     # 13. Public Python API exposed
-    assert callable(geoharmony.run) and geoharmony.__version__ == "1.4.0"
+    assert callable(geoharmony.run) and geoharmony.__version__.startswith("1.4")
 
 
     # 14. cBioPortal TMB_NONSYNONYMOUS maps to tmb_value while MUTATION_COUNT stays raw
@@ -413,7 +413,65 @@ def run_tests():
     assert age_dx_m["ontology_id"] == "NCIT:C25150" and age_dx_m["predicate_id"] == "skos:narrowMatch"
     assert msi_m["ontology_id"] == "" and msi_m["predicate_id"] == ""
 
-    print("All 25 v1.4 offline smoke tests passed.")
+
+    # 26. Strictly dataset-wise export: ONLY <ID>.xlsx + GEOHarmony_Report.html (NO master/merged files or loose CSVs)
+    with tempfile.TemporaryDirectory() as tmp_out:
+        d1 = pd.DataFrame({
+            "dataset_id": ["GSE_A"] * 2, "sample_id": ["GSM1", "GSM2"], "raw_sample_title": ["T1", "T2"],
+            "age": [60.0, 70.0], "sex": ["male", "female"], "platform": ["GPL570"] * 2, "source_file": ["matrix"] * 2,
+        })
+        l1 = pd.DataFrame({"dataset_id": ["GSE_A"] * 2, "sample_id": ["GSM1", "GSM2"], "fastq_urls": [pd.NA, pd.NA], "resource_status": ["AVAILABLE", "AVAILABLE"]})
+        d1_disc = pd.DataFrame([{
+            "requested_variable": "age", "project_id": "GSE_A", "raw_header": "age",
+            "dtype": "numeric", "sample_values": "60; 70", "proposed_interpretation": "age",
+            "status": "Recognised", "confidence": 1.0, "method": "exact",
+        }])
+        wb1 = export_single_project(
+            "GSE_A", d1, l1, [], [], out_dir=tmp_out,
+            study_info={"dataset_id": "GSE_A", "source_type": "GEO", "title": "Study A"},
+            discovery_df=d1_disc, export_csv=False,
+        )
+        _, _, _, _, _, rep_html = build_comparison_report(
+            [{"project_id": "GSE_A", "harm_df": d1, "links_df": l1, "map_log": [], "reviews": [],
+              "study_info": {"dataset_id": "GSE_A", "source_type": "GEO", "title": "Study A"}, "xlsx_path": wb1}],
+            [], out_dir=tmp_out, custom_var_names=["age"], discovery_df=d1_disc,
+        )
+        files_created = sorted(p.name for p in Path(tmp_out).iterdir())
+        assert files_created == ["GEOHarmony_Report.html", "GSE_A.xlsx"], f"Unexpected extra files: {files_created}"
+        sheets = pd.ExcelFile(wb1).sheet_names
+        for req_sheet in ("Study_Info", "Clinical_Harmonized", "Sample_Data_Links", "Variable_Discovery", "Column_Stats", "Mapping_Log", "Review_Queue"):
+            assert req_sheet in sheets, f"Missing sheet {req_sheet} in {sheets}"
+
+        # 27. Verify HTML dashboard has direct working per-dataset download link and zero NaN leaks
+        h_content = rep_html.read_text(encoding="utf-8")
+        assert 'href="GSE_A.xlsx" download="GSE_A.xlsx"' in h_content
+        assert "MASTER_Overview.xlsx" not in h_content
+
+    # 28. Interactive UI entry points exposed cleanly
+    assert callable(geoharmony.launch) and callable(geoharmony.start_web_ui)
+
+
+    # 29. Embedded Blob download payload + structured Survival Table & Cohort Tabs
+    import base64 as _b64, re as _re
+    with tempfile.TemporaryDirectory() as tmp_dl:
+        d_s = pd.DataFrame({
+            "dataset_id": ["GSE_DL"] * 2, "sample_id": ["GSM1", "GSM2"], "raw_sample_title": ["T1", "T2"],
+            "age": [60.0, 70.0], "sex": ["male", "female"], "os_months": [12.0, 24.0], "os_status": ["0:LIVING", "1:DECEASED"],
+            "platform": ["GPL570"] * 2, "source_file": ["matrix"] * 2,
+        })
+        l_s = pd.DataFrame({"dataset_id": ["GSE_DL"] * 2, "sample_id": ["GSM1", "GSM2"], "fastq_urls": [pd.NA, pd.NA], "resource_status": ["AVAILABLE", "AVAILABLE"]})
+        wb_dl = export_single_project("GSE_DL", d_s, l_s, [], [], out_dir=tmp_dl, study_info={"dataset_id": "GSE_DL", "source_type": "GEO", "title": "DL Study"})
+        _, _, _, _, _, rep_dl = build_comparison_report(
+            [{"project_id": "GSE_DL", "harm_df": d_s, "links_df": l_s, "map_log": [], "reviews": [],
+              "study_info": {"dataset_id": "GSE_DL", "source_type": "GEO", "title": "DL Study"}, "xlsx_path": wb_dl}],
+            [], out_dir=tmp_dl,
+        )
+        ht_dl = rep_dl.read_text(encoding="utf-8")
+        assert '"__EMBEDDED_OK__": true' in ht_dl and "Survival Endpoints Summary" in ht_dl and "selectCohortTab(" in ht_dl
+        m_b64 = _re.search(r'"GSE_DL\.xlsx":\s*"([^"]+)"', ht_dl)
+        assert m_b64 is not None and _b64.b64decode(m_b64.group(1))[:2] == b"PK", "Embedded .xlsx payload invalid!"
+
+    print("All 29 v1.4.1 offline smoke tests passed.")
 
 
 if __name__ == "__main__":

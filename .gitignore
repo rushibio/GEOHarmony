@@ -10,3 +10,8 @@ __pycache__/
 geoharmony_cache/
 build/
 dist/
+*.py[cod]
+geoharmony_out*/
+geoharmony_raw*/
+geoharmony_cache*/
+.ipynb_checkpoints/

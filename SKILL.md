@@ -6,7 +6,7 @@ description: Clinical metadata harmonizer, custom variable extractor, OpenAlex e
 # GEOHarmony Skill (v1.4)
 
 Use this skill when a user provides GEO (`GSE*`), SRA/ENA (`PRJNA*`, `SRP*`, `SRR*`), or cBioPortal (`coadread_dfci_2016`, `cbio:<id>`) accessions and wants:
-1. A cross-repository variable coverage matrix (`MASTER_Overview.xlsx`, `MASTER_Coverage_Report.csv`, `run_summary.json`).
+1. A cross-repository variable coverage matrix (`GEOHarmony_Report.html + dataset-wise <ID>.xlsx workbooks`, `MASTER_Coverage_Report.csv`, `run_summary.json`).
 2. Standalone per-project workbooks (`Study_Info`, `Clinical_Harmonized`, `Sample_Data_Links`, `Mapping_Log`, `Review_Queue`, `Longitudinal_Events`).
 3. Researcher-defined custom variables extracted cleanly via `--vars` (TXT/CSV/JSON).
 
